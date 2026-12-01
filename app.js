@@ -1,0 +1,984 @@
+/* DRF Tracker — accounts → sales review → DRF → approved / rejected / pending.
+   Storage: Firebase Firestore when a config is present, otherwise this browser (demo mode). */
+{
+'use strict';
+
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => iso(new Date());
+const D = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = D(s); d.setDate(d.getDate() + n); return iso(d); };
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmt = s => { if (!s) return ''; const d = D(s); return `${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()}`; };
+const fmtShort = s => { if (!s) return '—'; const d = D(s); return `${d.getDate()} ${MON[d.getMonth()]}`; };
+// Weeks are counted inside each month, like the Excel sheet: W1 = 1–7, W2 = 8–14, W3 = 15–21, W4 = 22–28, W5 = 29–end.
+const weekStart = s => { const d = +s.slice(8, 10); return s.slice(0, 8) + pad(d >= 29 ? 29 : 1 + 7 * Math.floor((d - 1) / 7)); };
+const weekNo = s => Math.min(5, Math.floor((+s.slice(8, 10) - 1) / 7) + 1);
+const monthEnd = s => { const d = D(s); return iso(new Date(d.getFullYear(), d.getMonth() + 1, 0)); };
+const weekEnd = k => +k.slice(8, 10) >= 29 ? monthEnd(k) : addDays(k, 6);
+const weekRange = k => { const e = weekEnd(k); return `${+k.slice(8, 10)}–${+e.slice(8, 10)} ${MON[+k.slice(5, 7) - 1]}`; };
+const monthLabel = k => `${['January','February','March','April','May','June','July','August','September','October','November','December'][+k.slice(5, 7) - 1]} ${k.slice(0, 4)}`;
+const monthStart = s => s.slice(0, 8) + '01';
+const quarterStart = s => { const d = D(s); return iso(new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3, 1)); };
+const yearStart = s => s.slice(0, 4) + '-01-01';
+const bucketKey = (s, g) => g === 'week' ? weekStart(s) : monthStart(s);
+const nextBucket = (k, g) => g === 'week' ? addDays(weekEnd(k), 1) : iso(new Date(D(k).getFullYear(), D(k).getMonth() + 1, 1));
+const bucketEnd = (k, g) => g === 'week' ? weekEnd(k) : monthEnd(k);
+const bucketLabel = (k, g) => { const d = D(k); return g === 'week' ? `W${weekNo(k)} ${MON[d.getMonth()]}` : `${MON[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`; };
+const inR = (s, f, t) => !!s && (!f || s >= f) && (!t || s <= t);
+const pct = (a, b) => b ? Math.round(a / b * 100) : null;
+const pctTxt = (a, b) => { const p = pct(a, b); return p === null ? '—' : p + '%'; };
+const keyOf = name => name.toLowerCase().replace(/\(.*?\)/g, ' ')
+  .replace(/\b(pvt|private|ltd|limited|llp|inc|india|technologies|technology|tech|systems|solutions|labs|the)\b/g, ' ')
+  .replace(/[^a-z0-9]/g, '') || name.toLowerCase();
+const newId = () => 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const nowISO = () => new Date().toISOString();
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+const LS = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch { } }
+};
+const K_DATA = 'drf-tracker:demo:v1', K_SET = 'drf-tracker:demo-settings:v1', K_CFG = 'drf-tracker:firebase-config', K_UI = 'drf-tracker:ui:v1';
+
+/* ---------- vocabulary ---------- */
+const REVIEW = { awaiting: 'Awaiting review', positive: 'Positive', negative: 'Negative', hold: 'On hold' };
+const DRF = { none: 'Not sent', pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
+const STAGES = [['new', 'New (not shared)'], ['with-sales', 'With sales'], ['shortlisted', 'Shortlisted for DRF'], ['dropped', 'Not a fit'], ['drf-pending', 'DRF pending'], ['drf-approved', 'DRF approved'], ['drf-rejected', 'DRF rejected'], ['drf-any', 'Any DRF submitted'], ['approved-no-mql', 'Approved, not MQL'], ['stale-pending', 'DRF pending 30+ days']];
+const stageOf = a => a.drf && a.drf !== 'none' ? 'drf-' + a.drf : a.review === 'positive' ? 'shortlisted' : a.review === 'negative' ? 'dropped' : !a.sharedOn ? 'new' : 'with-sales';
+const matchStage = (a, s) => {
+  if (!s) return true;
+  if (s === 'drf-any') return a.drf !== 'none';
+  if (s === 'approved-no-mql') return a.drf === 'approved' && !a.mql;
+  if (s === 'stale-pending') return a.drf === 'pending' && a.drfSubmittedOn && a.drfSubmittedOn <= addDays(today(), -30);
+  return stageOf(a) === s;
+};
+const ICON = {
+  ok: '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
+  bad: '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="2"/></svg>',
+  warn: '<svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 3.7V6l1.5 1" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>'
+};
+const STAGE_PILL = { 'drf-approved': ['ok', 'DRF approved'], 'drf-rejected': ['bad', 'DRF rejected'], 'drf-pending': ['warn', 'DRF pending'], shortlisted: ['acc', 'Shortlisted'], dropped: ['', 'Not a fit'], 'with-sales': ['', 'With sales'], new: ['', 'New'] };
+const stagePill = a => { const [c, l] = STAGE_PILL[stageOf(a)]; return `<span class="pill ${c}">${ICON[c] || ''}${l}</span>`; };
+const COLORS = { approved: 'var(--ok)', pending: 'var(--warn)', rejected: 'var(--bad)' };
+
+/* ---------- state ---------- */
+const DEFAULT_SETTINGS = () => ({
+  owners: [...(window.DRF_SEED?.owners || [])],
+  sources: ['Rahul', 'Dixon', 'Leadfeeder', 'LinkedIn page visit', 'Inbound', 'IndiaMART', 'Event / Expo', 'Automation tool', 'Not recorded'],
+  targets: { week: 5, month: 20, quarter: 60 }
+});
+const S = { accounts: [], settings: DEFAULT_SETTINGS(), mode: 'demo', user: null, ready: false, fbProject: '' };
+const savedUi = LS.get(K_UI) || {};
+const ui = {
+  view: 'dashboard',
+  dash: savedUi.dash || 'quarter',
+  rpt: Object.assign({ tab: 'weekly', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
+  month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
+};
+const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt });
+
+function fromSeed(Sd = window.DRF_SEED) {
+  if (!Sd) return [];
+  const RV = { p: 'positive', n: 'negative', w: 'hold', '': 'awaiting' }, DR = { n: 'none', p: 'pending', a: 'approved', r: 'rejected' };
+  const at = nowISO();
+  return Sd.rows.map((r, i) => {
+    const [name, si, gen, rv, rvd, oi, d, dd, fl, notes] = r;
+    return {
+      id: 'seed-' + String(i + 1).padStart(4, '0'), name, nameKey: keyOf(name), source: Sd.sources[si] || 'Not recorded',
+      generatedOn: gen, sharedOn: gen, review: RV[rv] || 'awaiting', reviewedOn: rvd || '', owner: oi >= 0 ? Sd.owners[oi] : '',
+      drf: DR[d] || 'none', drfSubmittedOn: dd || '', drfDecidedOn: d === 'a' || d === 'r' ? dd : '', mql: !!(fl & 1), sql: !!(fl & 2), notes: notes || '',
+      createdAt: at, updatedAt: at, updatedBy: 'Import', history: [{ at, by: 'Import', text: 'Imported from Progress.xlsx' }]
+    };
+  });
+}
+
+/* ---------- stores ---------- */
+const LocalStore = {
+  async init() {
+    let d = LS.get(K_DATA);
+    if (!Array.isArray(d)) { d = fromSeed(); LS.set(K_DATA, d); }
+    S.accounts = d;
+    const st = LS.get(K_SET); if (st) S.settings = Object.assign(DEFAULT_SETTINGS(), st);
+    S.mode = 'demo'; S.ready = true; render();
+  },
+  persist() { if (!LS.set(K_DATA, S.accounts)) toast('This browser blocks saving, so changes last until you reload.'); },
+  async add(docs) { S.accounts.push(...docs); this.persist(); },
+  async updateMany(list) {
+    for (const { id, patch, hist } of list) {
+      const a = S.accounts.find(x => x.id === id); if (!a) continue;
+      Object.assign(a, patch); if (hist) a.history = (a.history || []).concat(hist).slice(-60);
+    }
+    this.persist();
+  },
+  async remove(id) { S.accounts = S.accounts.filter(x => x.id !== id); this.persist(); },
+  async saveSettings(st) { S.settings = st; LS.set(K_SET, st); },
+  async replaceAll(docs) { S.accounts = docs; this.persist(); }
+};
+
+const FB_V = '10.12.2';
+const FirebaseStore = {
+  async init(cfg) {
+    const base = `https://www.gstatic.com/firebasejs/${FB_V}/`;
+    const [app, auth, fs] = await Promise.all([import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
+    this.m = { ...auth, ...fs };
+    this.app = app.initializeApp(cfg);
+    this.auth = auth.getAuth(this.app);
+    try { this.db = fs.initializeFirestore(this.app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) }); }
+    catch { this.db = fs.getFirestore(this.app); }
+    S.mode = 'firebase'; S.fbProject = cfg.projectId || '';
+    auth.onAuthStateChanged(this.auth, u => {
+      S.user = u; S.authKnown = true; S.denied = false;
+      S.needVerify = !!u && !u.emailVerified;
+      if (!u || S.needVerify) { this.unsub?.(); S.ready = false; S.accounts = []; render(); return; }
+      this.listen();
+    });
+  },
+  listen() {
+    const { collection, onSnapshot, doc } = this.m; this.unsub?.();
+    const denied = err => { if (err.code === 'permission-denied') { S.denied = true; S.ready = false; render(); } else fbError(err); };
+    const u1 = onSnapshot(collection(this.db, 'accounts'), snap => {
+      S.denied = false; S.accounts = snap.docs.map(d => ({ id: d.id, ...d.data() })); S.ready = true; render();
+    }, denied);
+    const u3 = onSnapshot(collection(this.db, 'team'), snap => { S.team = snap.docs.map(d => d.id).sort(); if (S.ready && ui.view === 'settings') render(); }, () => { });
+    const u2 = onSnapshot(doc(this.db, 'meta', 'settings'), d => {
+      if (d.exists()) S.settings = Object.assign(DEFAULT_SETTINGS(), d.data()); if (S.ready) render();
+    }, fbError);
+    this.unsub = () => { u1(); u2(); u3(); };
+  },
+  signIn(email, pw) { return this.m.signInWithEmailAndPassword(this.auth, email, pw); },
+  google() { return this.m.signInWithPopup(this.auth, new this.m.GoogleAuthProvider()); },
+  async signUp(email, pw) { const c = await this.m.createUserWithEmailAndPassword(this.auth, email, pw); await this.m.sendEmailVerification(c.user); },
+  resendVerify() { return this.m.sendEmailVerification(this.auth.currentUser); },
+  async recheck() { await this.auth.currentUser?.reload(); const u = this.auth.currentUser; S.needVerify = !!u && !u.emailVerified; if (!S.needVerify && u) this.listen(); else render(); },
+  addTeam(email) { return this.m.setDoc(this.m.doc(this.db, 'team', email), { addedBy: who(), addedAt: nowISO() }); },
+  removeTeam(email) { return this.m.deleteDoc(this.m.doc(this.db, 'team', email)); },
+  reset(email) { return this.m.sendPasswordResetEmail(this.auth, email); },
+  signOut() { return this.m.signOut(this.auth); },
+  async batched(items, fn) {
+    const { writeBatch } = this.m;
+    for (let i = 0; i < items.length; i += 400) { const b = writeBatch(this.db); items.slice(i, i + 400).forEach(x => fn(b, x)); await b.commit(); }
+  },
+  async add(docs) { const { doc } = this.m; await this.batched(docs, (b, d) => { const { id, ...rest } = d; b.set(doc(this.db, 'accounts', id), rest); }); },
+  async updateMany(list) {
+    const { doc, arrayUnion } = this.m;
+    await this.batched(list, (b, { id, patch, hist }) => { const p = { ...patch }; if (hist?.length) p.history = arrayUnion(...hist); b.update(doc(this.db, 'accounts', id), p); });
+  },
+  async remove(id) { await this.m.deleteDoc(this.m.doc(this.db, 'accounts', id)); },
+  async saveSettings(st) { S.settings = st; await this.m.setDoc(this.m.doc(this.db, 'meta', 'settings'), st); },
+  async replaceAll(docs) {
+    const { doc } = this.m;
+    await this.batched(S.accounts.map(a => a.id), (b, id) => b.delete(doc(this.db, 'accounts', id)));
+    await this.add(docs);
+  }
+};
+let store = LocalStore;
+
+function fbError(err) {
+  console.error(err);
+  const msg = err.code === 'permission-denied'
+    ? 'Firebase refused access. Check that your email is in the team list in firestore.rules.'
+    : 'Firebase error: ' + err.message;
+  toast(msg);
+}
+
+/* ---------- mutations ---------- */
+const who = () => S.user?.email || 'You';
+const refresh = () => { if (S.mode === 'demo') render(); };
+
+async function mutate(ids, fn, label, undoable = true) {
+  const list = [], before = [];
+  for (const id of ids) {
+    const a = S.accounts.find(x => x.id === id); if (!a) continue;
+    const p = fn(a); if (!p) continue;
+    const changed = {}, prev = {};
+    for (const k in p) if ((a[k] ?? '') !== (p[k] ?? '')) { changed[k] = p[k]; prev[k] = a[k] ?? (typeof p[k] === 'boolean' ? false : ''); }
+    if (!Object.keys(changed).length) continue;
+    const at = nowISO();
+    list.push({ id, patch: { ...changed, updatedAt: at, updatedBy: who() }, hist: [{ at, by: who(), text: label }] });
+    before.push({ id, patch: prev });
+  }
+  if (!list.length) { toast('Nothing changed'); return; }
+  try { await store.updateMany(list); } catch (e) { toast('Could not save: ' + e.message); return; }
+  refresh();
+  if (undoable) toast(`${label} · ${plural(list.length, 'account')}`, 'Undo', async () => {
+    const at = nowISO();
+    await store.updateMany(before.map(b => ({ id: b.id, patch: { ...b.patch, updatedAt: at, updatedBy: who() }, hist: [{ at, by: who(), text: 'Undo: ' + label }] })));
+    refresh();
+  });
+}
+
+const act = {
+  review: (ids, v) => mutate(ids, a => ({
+    review: v, reviewedOn: v === 'awaiting' ? '' : (a.review === v && a.reviewedOn ? a.reviewedOn : today()), sharedOn: a.sharedOn || today()
+  }), `Sales review → ${REVIEW[v]}`),
+  drf: (ids, v) => mutate(ids, a => v === 'none'
+    ? { drf: 'none', drfSubmittedOn: '', drfDecidedOn: '' }
+    : {
+      drf: v, review: 'positive', reviewedOn: a.reviewedOn || today(), sharedOn: a.sharedOn || today(),
+      drfSubmittedOn: a.drfSubmittedOn || today(),
+      drfDecidedOn: v === 'pending' ? '' : (a.drf === v && a.drfDecidedOn ? a.drfDecidedOn : today())
+    }, v === 'pending' ? 'Sent for DRF' : `DRF → ${DRF[v]}`),
+  share: ids => mutate(ids, a => ({ sharedOn: a.sharedOn || today() }), 'Shared with sales'),
+  owner: (ids, o) => mutate(ids, () => ({ owner: o }), `Owner → ${o || 'none'}`),
+  flag: (id, f) => {
+    const a = S.accounts.find(x => x.id === id); if (!a) return;
+    const v = !a[f];
+    return mutate([id], x => f === 'sql' ? { sql: v, mql: v ? true : x.mql } : { mql: v, sql: v ? x.sql : false }, `${f.toUpperCase()} ${v ? 'on' : 'off'}`);
+  }
+};
+
+/* ---------- stats ---------- */
+function stats(f, t, list = S.accounts) {
+  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 };
+  for (const a of list) {
+    if (inR(a.generatedOn, f, t)) r.gen++;
+    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[a.review]]++; }
+    if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; r[{ approved: 'ap', rejected: 'rj', pending: 'pe' }[a.drf]]++; if (a.mql) r.mql++; if (a.sql) r.sql++; }
+  }
+  return r;
+}
+function buckets(f, t, g) {
+  const out = []; let k = bucketKey(f, g);
+  while (k <= t) { const e = bucketEnd(k, g); out.push({ key: k, from: k < f ? f : k, to: e > t ? t : e, label: bucketLabel(k, g), ...stats(k < f ? f : k, e > t ? t : e) }); k = nextBucket(k, g); }
+  return out;
+}
+
+/* ---------- small UI pieces ---------- */
+let toastT;
+function toast(msg, btn, fn) {
+  const l = $('#layer'); $('.toast', l)?.remove(); clearTimeout(toastT);
+  const el = document.createElement('div'); el.className = 'toast'; el.setAttribute('role', 'status');
+  el.innerHTML = `<span>${esc(msg)}</span>${btn ? `<button type="button">${esc(btn)}</button>` : ''}`;
+  if (btn) el.querySelector('button').onclick = () => { el.remove(); fn(); };
+  l.append(el); toastT = setTimeout(() => el.remove(), btn ? 7000 : 4500);
+}
+const tip = $('#tip');
+function showTip(html, x, y) {
+  tip.innerHTML = html; tip.classList.remove('hidden');
+  const r = tip.getBoundingClientRect();
+  let lx = x + 14, ly = y + 14;
+  if (lx + r.width > innerWidth - 8) lx = x - r.width - 14;
+  if (ly + r.height > innerHeight - 8) ly = y - r.height - 14;
+  tip.style.left = Math.max(8, lx) + 'px'; tip.style.top = Math.max(8, ly) + 'px';
+}
+const hideTip = () => tip.classList.add('hidden');
+const opts = (arr, cur, blank) => (blank !== undefined ? `<option value="">${esc(blank)}</option>` : '') + arr.map(o => { const [v, l] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`; }).join('');
+const ownersList = () => [...new Set([...S.settings.owners, ...S.accounts.map(a => a.owner).filter(Boolean)])].sort();
+const sourcesList = () => [...new Set([...S.settings.sources, ...S.accounts.map(a => a.source).filter(Boolean)])];
+const tgt = g => +S.settings.targets?.[g] || 0;
+
+/* ---------- charts ---------- */
+const niceTicks = v => { const step = niceMax(Math.max(v, 1) / 4); const top = Math.max(step, Math.ceil(v / step) * step); return { top, step: step < 1 ? 1 : step }; };
+const niceMax = v => { if (v <= 0) return 1; const p = 10 ** Math.floor(Math.log10(v)); const n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p; };
+const topRound = (x, y, w, h, r) => { r = Math.min(r, w / 2, h); return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`; };
+function mountChart(el, drawFn) {
+  el._ro?.disconnect();
+  const svg = el.querySelector('svg');
+  const draw = () => { if (el.clientWidth) drawFn(svg, el.clientWidth, el.clientHeight); };
+  el._ro = new ResizeObserver(draw); el._ro.observe(el); draw();
+}
+function stackChart(el, bs, target) {
+  mountChart(el, (svg, W, H) => {
+    const narrow = W < 520, m = { l: 30, r: target ? 60 : 8, t: 18, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const { top, step } = niceTicks(Math.ceil(Math.max(target || 0, ...bs.map(b => b.drf), 1)));
+    const y = v => m.t + ih - v / top * ih, n = bs.length || 1, bw = iw / n, barW = Math.max(6, Math.min(44, bw * .6));
+    const every = Math.ceil(n / Math.max(1, Math.floor(iw / (narrow ? 52 : 64))));
+    let s = '';
+    for (let v = 0; v <= top + 1e-9; v += step) { const yy = y(v); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yy}" y2="${yy}" stroke="var(--line)"/><text x="${m.l - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="var(--faint)">${Math.round(v)}</text>`; }
+    bs.forEach((b, i) => {
+      const x = m.l + bw * i + (bw - barW) / 2; let base = b.ap + b.pe + b.rj, acc = 0;
+      const segs = [['ap', 'approved'], ['pe', 'pending'], ['rj', 'rejected']].filter(([k]) => b[k] > 0);
+      segs.forEach(([k, c], j) => {
+        const y0 = y(acc), y1 = y(acc + b[k]); acc += b[k];
+        const h = Math.max(0, y0 - y1 - (j < segs.length - 1 ? 2 : 0));
+        s += j === segs.length - 1 ? `<path d="${topRound(x, y1, barW, h, 4)}" fill="${COLORS[c]}"/>` : `<rect x="${x}" y="${y1 + 2}" width="${barW}" height="${h}" fill="${COLORS[c]}"/>`;
+      });
+      if (base && (!narrow || n <= 8)) s += `<text x="${x + barW / 2}" y="${y(base) - 5}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)" stroke="var(--bg)" stroke-width="3" paint-order="stroke">${base}</text>`;
+      if (i % every === 0) s += `<text x="${x + barW / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(b.label)}</text>`;
+      s += `<rect data-i="${i}" x="${m.l + bw * i}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent"/>`;
+    });
+    if (target) { const ty = y(target); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${ty}" y2="${ty}" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="5 4"/><text x="${m.l + iw + 6}" y="${ty + 4}" font-size="11.5" fill="var(--ink)">Target ${target}</text>`; }
+    s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--line2)"/>`;
+    svg.innerHTML = s;
+    svg.onmousemove = e => {
+      const i = e.target.dataset?.i; if (i === undefined) return hideTip(); const b = bs[i];
+      showTip(`<b>${esc(b.label)}</b>${[['Approved', b.ap, 'approved'], ['Pending', b.pe, 'pending'], ['Rejected', b.rj, 'rejected']].map(([l, v, c]) => `<div class="tr"><span><i style="background:${COLORS[c]}"></i>${l}</span><span>${v}</span></div>`).join('')}<div class="tr"><span>DRF sent</span><b>${b.drf}</b></div>${target ? `<div class="tr"><span>Target</span><span>${target}</span></div>` : ''}`, e.clientX, e.clientY);
+    };
+    svg.onmouseleave = hideTip;
+  });
+}
+function lineChart(el, bs, series) {
+  mountChart(el, (svg, W, H) => {
+    const narrow = W < 520, m = { l: 30, r: 12, t: 16, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const { top, step } = niceTicks(Math.ceil(Math.max(1, ...bs.flatMap(b => series.map(s => b[s.key])))));
+    const n = bs.length, x = i => m.l + (n === 1 ? iw / 2 : iw * i / (n - 1)), y = v => m.t + ih - v / top * ih;
+    const every = Math.ceil(n / Math.max(1, Math.floor(iw / (narrow ? 52 : 64))));
+    let s = '';
+    for (let v = 0; v <= top + 1e-9; v += step) { const yy = y(v); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yy}" y2="${yy}" stroke="var(--line)"/><text x="${m.l - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="var(--faint)">${Math.round(v)}</text>`; }
+    bs.forEach((b, i) => { if (i % every === 0) s += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(b.label)}</text>`; });
+    s += `<line id="xh" x1="0" x2="0" y1="${m.t}" y2="${m.t + ih}" stroke="var(--line2)" visibility="hidden"/>`;
+    series.forEach(se => {
+      s += `<polyline fill="none" stroke="${se.color}" stroke-width="2" stroke-linejoin="round" points="${bs.map((b, i) => `${x(i)},${y(b[se.key])}`).join(' ')}"/>`;
+      bs.forEach((b, i) => { s += `<circle cx="${x(i)}" cy="${y(b[se.key])}" r="4" fill="${se.color}" stroke="var(--bg)" stroke-width="2"/>`; });
+    });
+    s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--line2)"/><rect id="hit" x="${m.l - 10}" y="${m.t}" width="${iw + 20}" height="${ih}" fill="transparent"/>`;
+    svg.innerHTML = s;
+    const xh = svg.querySelector('#xh');
+    svg.onmousemove = e => {
+      const r = svg.getBoundingClientRect(), px = e.clientX - r.left;
+      const i = Math.max(0, Math.min(n - 1, Math.round(n === 1 ? 0 : (px - m.l) / iw * (n - 1)))), b = bs[i];
+      xh.setAttribute('x1', x(i)); xh.setAttribute('x2', x(i)); xh.setAttribute('visibility', 'visible');
+      showTip(`<b>${esc(b.label)}</b>${series.map(se => `<div class="tr"><span><i style="background:${se.color}"></i>${se.label}</span><span>${b[se.key]}</span></div>`).join('')}<div class="tr"><span>Positive rate</span><span>${pctTxt(b.pos, b.rev)}</span></div>`, e.clientX, e.clientY);
+    };
+    svg.onmouseleave = () => { hideTip(); xh.setAttribute('visibility', 'hidden'); };
+  });
+}
+const legendStack = target => `<div class="legend"><span><i class="sw" style="background:var(--ok)"></i>Approved</span><span><i class="sw" style="background:var(--warn)"></i>Pending</span><span><i class="sw" style="background:var(--bad)"></i>Rejected</span>${target ? '<span><i class="ln"></i>Target</span>' : ''}</div>`;
+
+/* ---------- routing / render ---------- */
+const VIEWS = ['dashboard', 'accounts', 'drf', 'reports', 'settings'];
+function route() { const h = location.hash.slice(1); ui.view = VIEWS.includes(h) ? h : 'dashboard'; render(); window.scrollTo(0, 0); }
+function render() {
+  $('#boot')?.remove();
+  const badge = $('#modeBadge');
+  badge.textContent = S.mode === 'firebase' ? (S.user ? 'Live · Firebase' : S.authKnown ? 'Firebase · signed out' : 'Connecting…') : 'Demo · this browser';
+  badge.classList.toggle('live', S.mode === 'firebase' && !!S.user);
+  const needLogin = S.mode === 'firebase' && S.authKnown && (!S.user || S.needVerify || S.denied);
+  $('#addBtn').classList.toggle('hidden', needLogin || !S.ready || ui.view === 'accounts' || ui.view === 'drf');
+  $$('.nav a').forEach(a => { if (a.dataset.v === ui.view && !needLogin) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  $$('main>section').forEach(s => s.classList.add('hidden'));
+  if (needLogin) { const v = $('#v-login'); v.classList.remove('hidden'); renderLogin(v); return; }
+  if (!S.ready) { const v = $('#v-login'); v.classList.remove('hidden'); v.innerHTML = '<p class="muted">Loading your accounts…</p>'; return; }
+  const v = $('#v-' + ui.view); v.classList.remove('hidden');
+  ({ dashboard: renderDashboard, accounts: x => renderSheet(x, 'accounts'), drf: x => renderSheet(x, 'drf'), reports: renderReports, settings: renderSettings })[ui.view](v);
+}
+
+/* ---------- login ---------- */
+const OWNER = () => (window.TRACKER_OWNER || '').toLowerCase();
+const isOwner = () => !!S.user && (S.user.email || '').toLowerCase() === OWNER();
+function renderLogin(v) {
+  const state = !S.user ? 'login' : S.needVerify ? 'verify' : 'denied';
+  if (v.dataset.state === state && $('.login', v)) return;
+  v.dataset.state = state;
+  if (state === 'verify') {
+    v.innerHTML = `<div class="login card"><h1>Check your inbox</h1><p>We sent a verification link to <b>${esc(S.user.email)}</b>. Open it, then come back and click Continue. Check spam if you don't see it.</p>
+      <button class="btn primary" type="button" id="vfGo">I've verified, continue</button>
+      <div class="row"><button class="btn" type="button" id="vfRe">Send the link again</button><button class="btn ghost" type="button" data-act="signout">Use another account</button></div></div>`;
+    $('#vfGo').onclick = () => FirebaseStore.recheck();
+    $('#vfRe').onclick = async () => { try { await FirebaseStore.resendVerify(); toast('Sent again'); } catch (e) { toast(e.message); } };
+    return;
+  }
+  if (state === 'denied') {
+    v.innerHTML = `<div class="login card"><h1>Almost there</h1><p>You're signed in as <b>${esc(S.user.email)}</b>, but this email isn't on the DRF Tracker team yet.</p>
+      <p class="muted">Ask ${esc(OWNER() || 'the tracker owner')} to add it under Settings → Team. Then reload this page.</p>
+      <div class="row"><button class="btn primary" type="button" onclick="location.reload()">Reload</button><button class="btn" type="button" data-act="signout">Use another account</button></div></div>`;
+    return;
+  }
+  v.innerHTML = `<div class="login card">
+    <h1>Sign in</h1><p class="muted" style="margin:0">DRF Tracker. Only people added to the team can see the data.</p>
+    <button class="btn primary" type="button" id="lgG"><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>Continue with Google</button>
+    <div class="or"><span>or use your work email</span></div>
+    <form id="loginForm" style="display:grid;gap:12px">
+      <label class="f"><span>Email</span><input type="email" id="lgE" autocomplete="username" required></label>
+      <label class="f"><span>Password</span><input type="password" id="lgP" autocomplete="current-password" minlength="6" required></label>
+      <p id="lgErr" class="small" style="color:var(--bad-ink);margin:0" role="alert"></p>
+      <div class="row"><button class="btn" type="submit">Sign in</button><button class="btn" type="button" id="lgNew">Create my login</button></div>
+      <button class="btn ghost sm" type="button" id="lgReset">Forgot password?</button>
+    </form>
+    <p class="small muted" style="margin:0">First time with a work email? Type your email and choose a password, then click <b>Create my login</b>. We'll email you a link to confirm it's you.</p></div>`;
+  const err = m => { $('#lgErr').textContent = m; };
+  const nice = e => /popup-closed|cancelled-popup/.test(e.code || '') ? '' : /invalid|wrong|not-found|credential/.test(e.code || '') ? 'That email and password do not match.' : /email-already-in-use/.test(e.code || '') ? 'This email already has a login. Click Sign in instead.' : /weak-password/.test(e.code || '') ? 'Use at least 6 characters for the password.' : e.message;
+  $('#lgG').onclick = async () => { err(''); try { await FirebaseStore.google(); } catch (e) { err(nice(e)); } };
+  $('#loginForm').onsubmit = async e => { e.preventDefault(); err(''); try { await FirebaseStore.signIn($('#lgE').value.trim(), $('#lgP').value); } catch (x) { err(nice(x)); } };
+  $('#lgNew').onclick = async () => {
+    const em = $('#lgE').value.trim(), pw = $('#lgP').value; err('');
+    if (!em || pw.length < 6) { err('Type your work email and a password of at least 6 characters.'); return; }
+    try { await FirebaseStore.signUp(em, pw); } catch (x) { err(nice(x)); }
+  };
+  $('#lgReset').onclick = async () => {
+    const em = $('#lgE').value.trim(); if (!em) { err('Type your email first.'); return; }
+    try { await FirebaseStore.reset(em); toast('Password reset email sent to ' + em); } catch (x) { err(nice(x)); }
+  };
+}
+
+/* ---------- dashboard ---------- */
+const PERIODS = [['week', 'This week'], ['month', 'This month'], ['quarter', 'This quarter'], ['year', 'This year'], ['all', 'All time']];
+function periodRange(p, t = today()) {
+  if (p === 'week') { const f = weekStart(t), pf = weekStart(addDays(f, -1)); const pt = addDays(pf, daysIn(f, t)); return [f, t, pf, pt > weekEnd(pf) ? weekEnd(pf) : pt]; }
+  if (p === 'month') { const f = monthStart(t); const pf = monthStart(addDays(f, -1)); return [f, t, pf, addDays(pf, daysIn(f, t))]; }
+  if (p === 'quarter') { const f = quarterStart(t); const pf = quarterStart(addDays(f, -1)); return [f, t, pf, addDays(pf, daysIn(f, t))]; }
+  if (p === 'year') { const f = yearStart(t); const pf = yearStart(addDays(f, -1)); return [f, t, pf, addDays(pf, daysIn(f, t))]; }
+  return ['', t, null, null];
+}
+function daysIn(f, t) { return Math.round((D(t) - D(f)) / 864e5); }
+const periodTarget = p => p === 'week' ? tgt('week') : p === 'month' ? tgt('month') : p === 'quarter' ? tgt('quarter') : p === 'year' ? tgt('month') * 12 : 0;
+
+function renderDashboard(v) {
+  const [f, t, pf, pt] = periodRange(ui.dash);
+  const st = stats(f, t), pv = pf ? stats(pf, pt) : null;
+  const pLabel = PERIODS.find(p => p[0] === ui.dash)[1].toLowerCase();
+  const target = periodTarget(ui.dash);
+  const allPending = S.accounts.filter(a => a.drf === 'pending').length;
+  const delta = (k) => pv ? (() => { const d = st[k] - pv[k]; return `<span class="d">${d === 0 ? 'same as' : (d > 0 ? '+' : '') + d + ' vs'} last period</span>`; })() : '<span class="d">since January</span>';
+  const kp = [
+    ['Accounts generated', st.gen, delta('gen'), ''],
+    ['Reviewed by sales', st.rev, `<span class="d">${pctTxt(st.pos, st.rev)} positive</span>`, ''],
+    ['Sent for DRF', st.drf, target ? `<span class="d">${st.drf} of ${target} target</span>` : delta('drf'), 'var(--accent)'],
+    ['DRF approved', st.ap, `<span class="d">${pctTxt(st.ap, st.ap + st.rj)} approval rate</span>`, 'var(--ok)'],
+    ['DRF rejected', st.rj, delta('rj'), 'var(--bad)'],
+    ['DRF pending', st.pe, `<span class="d">${allPending} pending overall</span>`, 'var(--warn)']
+  ];
+  // cohort funnel: accounts generated in the period
+  const co = S.accounts.filter(a => inR(a.generatedOn, f, t));
+  const fn = [
+    ['Generated', co.length, ''], ['Shared with sales', co.filter(a => a.sharedOn).length, ''],
+    ['Reviewed', co.filter(a => a.review !== 'awaiting').length, ''], ['Positive', co.filter(a => a.review === 'positive').length, ''],
+    ['Sent for DRF', co.filter(a => a.drf !== 'none').length, ''], ['DRF approved', co.filter(a => a.drf === 'approved').length, 'ok'],
+    ['MQL', co.filter(a => a.mql).length, 's1'], ['SQL', co.filter(a => a.sql).length, 's1']
+  ];
+  const fmax = Math.max(1, fn[0][1]);
+  // attention
+  const old = d => d && d <= addDays(today(), -30);
+  const L = {
+    waiting: S.accounts.filter(a => stageOf(a) === 'with-sales').sort((a, b) => a.sharedOn < b.sharedOn ? -1 : 1),
+    short: S.accounts.filter(a => stageOf(a) === 'shortlisted').sort((a, b) => a.reviewedOn < b.reviewedOn ? -1 : 1),
+    stale: S.accounts.filter(a => a.drf === 'pending' && old(a.drfSubmittedOn)).sort((a, b) => a.drfSubmittedOn < b.drfSubmittedOn ? -1 : 1),
+    nomql: S.accounts.filter(a => a.drf === 'approved' && !a.mql)
+  };
+  const att = (t, d, list, stage) => `<div class="att-i"><div><div class="t">${t}</div><div class="names">${list.length ? esc(list.slice(0, 4).map(a => a.name).join(', ')) + (list.length > 4 ? '…' : '') : d}</div></div>
+    <div style="display:flex;gap:10px;align-items:center"><span class="n">${list.length}</span>${list.length ? `<button class="btn sm" data-act="goto" data-f='${esc(JSON.stringify({ stage }))}' data-t="${esc(t)}">Open</button>` : ''}</div></div>`;
+  const last12 = (() => { const t2 = today(); const f2 = monthStart(addDays(monthStart(t2), -334)); return buckets(f2, t2, 'month'); })();
+
+  v.innerHTML = `<div class="view-h"><div><h1>DRF pipeline</h1><p>${st.drf} accounts sent for DRF ${ui.dash === 'all' ? 'so far' : pLabel}${target ? `, against a target of ${target}` : ''}. ${st.ap} approved, ${st.rj} rejected, ${st.pe} still pending.</p></div>
+    <div class="chips" role="group" aria-label="Period">${PERIODS.map(([k, l]) => `<button class="chip" type="button" data-act="period" data-v="${k}" aria-pressed="${k === ui.dash}">${l}</button>`).join('')}</div></div>
+    <div class="kpis">${kp.map(([k, val, d, c]) => `<div class="kpi"><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${k}</div><div class="v">${val}</div>${d}</div>`).join('')}</div>
+    <div class="grid g-dash">
+      <div class="card"><h2>Where ${ui.dash === 'all' ? 'all accounts' : `${pLabel}'s accounts`} got to</h2><p class="small muted" style="margin:-6px 0 12px">Accounts generated ${ui.dash === 'all' ? 'since January' : pLabel}, by the furthest stage they reached.</p>
+        <div class="funnel">${fn.map(([l, n, c], i) => `<div class="fn"><span>${l}</span><div class="bar"><i class="${c}" style="width:${n / fmax * 100}%"></i></div><span class="c">${n}</span><span class="cv">${i ? pctTxt(n, fn[i - 1][1]) : ''}</span></div>`).join('')}</div>
+        <p class="small muted" style="margin:10px 0 0">Right column: share of the step above.</p></div>
+      <div class="card"><h2>DRF sent each month</h2>${legendStack(tgt('month'))}<div class="fig" id="dashChart"><svg role="img" aria-label="DRF submissions per month, stacked by outcome"></svg></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h2>Needs attention</h2><div class="att">
+      ${att('Waiting for a sales review', 'Nothing waiting', L.waiting, 'with-sales')}
+      ${att('Shortlisted, not yet sent for DRF', 'Every positive account has a DRF', L.short, 'shortlisted')}
+      ${att('DRF pending for over 30 days', 'No old pending DRFs', L.stale, 'stale-pending')}
+      ${att('DRF approved, not yet marked MQL', 'All approved accounts are MQL', L.nomql, 'approved-no-mql')}
+    </div></div>`;
+  stackChart($('#dashChart'), last12, tgt('month'));
+}
+
+/* ---------- the two sheets: Accounts (sales review) and DRF ---------- */
+function filtered(F) {
+  const q = (F.q || '').trim().toLowerCase();
+  return S.accounts.filter(a =>
+    (!q || a.name.toLowerCase().includes(q) || (a.notes || '').toLowerCase().includes(q)) &&
+    matchStage(a, F.stage) && (!F.source || a.source === F.source) &&
+    (!F.owner || (F.owner === '__none' ? !a.owner : a.owner === F.owner)) &&
+    (!F.from && !F.to || inR(a[F.field || 'generatedOn'], F.from, F.to)));
+}
+const SHEET = {
+  accounts: { field: 'generatedOn', title: 'Accounts', sub: 'Accounts found by marketing and shared with sales, week by week. Mark the sales review here; positive accounts move to the DRF sheet.' },
+  drf: { field: 'drfSubmittedOn', title: 'DRF', sub: 'Accounts sent for DRF, week by week. Set the owner and mark each one Approved, Rejected or Pending.' }
+};
+function monthsWithData(field) {
+  const set = new Set([monthStart(today())]);
+  for (const a of S.accounts) if (a[field]) set.add(monthStart(a[field]));
+  return [...set].sort().reverse();
+}
+const reviewSeg = a => `<span class="seg">${[['positive', 'Positive', 'a'], ['negative', 'Negative', 'r'], ['hold', 'On hold', 'p']].map(([k, l, c]) => `<button type="button" class="${c}" data-act="rev" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.review === k}">${l}</button>`).join('')}</span>`;
+const drfSeg = a => `<span class="seg">${['pending', 'approved', 'rejected'].map(k => `<button type="button" class="${k[0]}" data-act="drf" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.drf === k}">${DRF[k]}</button>`).join('')}</span>`;
+const drfNext = a => a.drf !== 'none' ? `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}DRF ${DRF[a.drf].toLowerCase()}</span>`
+  : a.review === 'positive' ? `<button class="btn sm primary" type="button" data-act="drf" data-id="${esc(a.id)}" data-v="pending">Send for DRF</button>` : '<span class="muted small">—</span>';
+function accTable(list, withDate) {
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Source</th><th>${withDate ? 'Added' : 'Added'}</th><th>Sales review</th><th>DRF</th></tr></thead><tbody>${list.map((a, i) => `<tr>
+    <td class="r muted">${i + 1}</td>
+    <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
+    <td data-l="Source">${esc(a.source)}</td>
+    <td data-l="Added" class="num">${fmtShort(a.generatedOn)}</td>
+    <td data-l="Review">${reviewSeg(a)}</td>
+    <td data-l="DRF">${drfNext(a)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function drfTable(list) {
+  const owners = ownersList();
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
+    <td class="r muted">${i + 1}</td>
+    <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
+    <td data-l="Sent on" class="num">${fmtShort(a.drfSubmittedOn)}</td>
+    <td data-l="Owner"><select class="inl" data-chg="owner" data-id="${esc(a.id)}" aria-label="Account owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, 'Choose…')}</select></td>
+    <td data-l="Status">${drfSeg(a)}</td>
+    <td data-l="MQL / SQL"><span style="display:inline-flex;gap:4px"><button type="button" class="flag" data-act="flag" data-f="mql" data-id="${esc(a.id)}" aria-pressed="${!!a.mql}">MQL</button><button type="button" class="flag" data-act="flag" data-f="sql" data-id="${esc(a.id)}" aria-pressed="${!!a.sql}">SQL</button></span></td>
+    <td data-l="Notes" class="note-c"><button type="button" data-act="open" data-id="${esc(a.id)}" title="${esc(a.notes)}">${a.notes ? esc(a.notes.length > 60 ? a.notes.slice(0, 58) + '…' : a.notes) : '<span class="muted">Add note</span>'}</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+const sortBy = field => (a, b) => (a[field] || '') < (b[field] || '') ? -1 : (a[field] || '') > (b[field] || '') ? 1 : a.name.localeCompare(b.name);
+
+function renderSheet(v, kind) {
+  const cfg = SHEET[kind];
+  if (v.dataset.mounted !== '1') {
+    v.dataset.mounted = '1';
+    v.innerHTML = `<div class="view-h"><div><h1>${cfg.title}</h1><p>${cfg.sub}</p></div>
+      <div class="row no-print"><input type="search" class="sq" placeholder="Find an account in any month" aria-label="Find an account" style="width:260px">
+      <button class="btn primary" type="button" data-act="add-${kind}">+ Add ${kind === 'drf' ? 'DRF accounts' : 'accounts'}</button></div></div>
+      <div class="sheet-body"></div>`;
+    let deb; $('.sq', v).oninput = e => { clearTimeout(deb); deb = setTimeout(() => { ui.q[kind] = e.target.value; updateSheet(v, kind); }, 150); };
+  }
+  updateSheet(v, kind);
+}
+function updateSheet(v, kind) {
+  const cfg = SHEET[kind], body = $('.sheet-body', v), q = ui.q[kind].trim();
+  // list mode: search, or a drill-down from the dashboard / reports
+  const list = q.length >= 2 ? { title: `Accounts matching “${q}”`, F: { q } } : ui.list[kind];
+  if (list) {
+    const F = { ...list.F }; if (kind === 'drf' && !F.stage) F.stage = 'drf-any';
+    const rows = filtered(F).sort(sortBy(cfg.field)).reverse();
+    body.innerHTML = `<div class="listbar"><div><b>${esc(list.title)}</b> <span class="muted">· ${plural(rows.length, 'account')}</span></div>
+      <button class="btn sm" type="button" data-act="list-close" data-k="${kind}">Back to weekly view</button></div>
+      ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows)) : '<div class="card empty">No accounts found.</div>'}`;
+    return;
+  }
+  const months = monthsWithData(cfg.field), m = ui.month[kind] && months.includes(ui.month[kind]) ? ui.month[kind] : months[0];
+  ui.month[kind] = m;
+  const me = monthEnd(m), inMonth = S.accounts.filter(a => inR(a[cfg.field], m, me) && (kind === 'accounts' || a.drf !== 'none'));
+  const idx = months.indexOf(m);
+  // month summary
+  let summary;
+  if (kind === 'accounts') {
+    const c = k => inMonth.filter(a => a.review === k).length, sent = inMonth.filter(a => a.drf !== 'none').length;
+    summary = [['Accounts added', inMonth.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Sent for DRF', sent, 'var(--accent)']];
+  } else {
+    const c = k => inMonth.filter(a => a.drf === k).length, t = tgt('month');
+    summary = [['Sent for DRF', inMonth.length + (t ? `<small> / ${t}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL', `${inMonth.filter(a => a.mql).length} / ${inMonth.filter(a => a.sql).length}`, 'var(--s1)']];
+  }
+  // weeks
+  const weeks = []; for (let k = m; k <= me; k = addDays(weekEnd(k), 1)) weeks.push(k);
+  const wk = weeks.filter(k => k <= today()).map(k => {
+    const rows = inMonth.filter(a => inR(a[cfg.field], k, weekEnd(k))).sort(sortBy(cfg.field));
+    let meta;
+    if (kind === 'accounts') {
+      const c = r => rows.filter(a => a.review === r).length;
+      meta = rows.length ? `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}` : '';
+    } else {
+      const c = r => rows.filter(a => a.drf === r).length, t = tgt('week');
+      meta = rows.length ? `${rows.length} sent${t ? ` (target ${t}${rows.length >= t ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending` : (t ? `0 sent (target ${t})` : '');
+    }
+    return `<section class="week card"><header class="wk-h"><h2>Week ${weekNo(k)} <span class="muted">· ${weekRange(k)}</span></h2><div class="wk-m small">${meta}</div></header>
+      ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows)) : `<p class="muted small" style="margin:0">${kind === 'drf' ? 'No DRFs sent this week.' : 'No accounts added this week.'}</p>`}</section>`;
+  });
+  body.innerHTML = `<div class="monthbar">
+      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx + 1] || ''}" ${months[idx + 1] ? '' : 'disabled'} aria-label="Previous month">‹</button>
+      <select data-chg="mon" data-k="${kind}" aria-label="Month">${months.map(x => `<option value="${x}"${x === m ? ' selected' : ''}>${monthLabel(x)}</option>`).join('')}</select>
+      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next month">›</button>
+    </div>
+    <div class="msum">${summary.map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
+    ${wk.join('') || '<div class="card empty">Nothing this month yet.</div>'}`;
+}
+
+/* ---------- drawer: edit one account ---------- */
+function openDrawer(id) {
+  const a = S.accounts.find(x => x.id === id); if (!a) return;
+  const owners = ownersList(), sources = sourcesList();
+  const l = $('#layer');
+  l.innerHTML = `<div class="scrim" data-act="close"></div><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dwT">
+    <header><div><h2 id="dwT">${esc(a.name)}</h2><div style="margin-top:6px">${stagePill(a)}</div></div><button class="x" data-act="close" aria-label="Close">×</button></header>
+    <form class="body" id="dwF">
+      <div class="sec"><h3>Account</h3>
+        <label class="f"><span>Account name</span><input type="text" name="name" value="${esc(a.name)}" required></label>
+        <div class="row"><label class="f"><span>Source</span><select name="source">${opts(sources.includes(a.source) ? sources : [...sources, a.source], a.source)}</select></label>
+        <label class="f"><span>Generated on</span><input type="date" name="generatedOn" value="${esc(a.generatedOn)}" required></label></div>
+        <label class="f"><span>Shared with sales on</span><input type="date" name="sharedOn" value="${esc(a.sharedOn)}"></label></div>
+      <div class="sec"><h3>Sales review</h3>
+        <div class="row"><label class="f"><span>Review</span><select name="review">${opts(Object.entries(REVIEW), a.review)}</select></label>
+        <label class="f"><span>Reviewed on</span><input type="date" name="reviewedOn" value="${esc(a.reviewedOn)}"></label></div></div>
+      <div class="sec"><h3>DRF</h3>
+        <div class="row"><label class="f"><span>DRF status</span><select name="drf">${opts(Object.entries(DRF), a.drf)}</select></label>
+        <label class="f"><span>Account owner (sales)</span><select name="owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, '—')}</select></label></div>
+        <div class="row"><label class="f"><span>DRF sent on</span><input type="date" name="drfSubmittedOn" value="${esc(a.drfSubmittedOn)}"></label>
+        <label class="f"><span>Decision on</span><input type="date" name="drfDecidedOn" value="${esc(a.drfDecidedOn)}"></label></div>
+        <div class="row" style="align-items:center"><label style="display:flex;gap:8px;align-items:center;flex:0 0 auto"><input type="checkbox" name="mql" ${a.mql ? 'checked' : ''}> MQL</label>
+        <label style="display:flex;gap:8px;align-items:center;flex:0 0 auto"><input type="checkbox" name="sql" ${a.sql ? 'checked' : ''}> SQL</label></div></div>
+      <div class="sec"><h3>Notes</h3><textarea name="notes" aria-label="Notes">${esc(a.notes)}</textarea></div>
+      <div class="sec"><h3>History</h3><ul class="hist">${(a.history || []).slice().reverse().slice(0, 15).map(h => `<li><span>${fmtShort(h.at.slice(0, 10))}</span><span>${esc(h.text)} <span class="muted">· ${esc(h.by)}</span></span></li>`).join('') || '<li><span></span><span>No changes yet</span></li>'}</ul></div>
+    </form>
+    <footer><button class="btn danger" type="button" id="dwDel" style="margin-right:auto">Delete</button><button class="btn" type="button" data-act="close">Cancel</button><button class="btn primary" type="submit" form="dwF">Save</button></footer></aside>`;
+  $('input[name=name]', l).focus();
+  $('#dwF').onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), g = k => (fd.get(k) || '').toString().trim();
+    const p = { name: g('name'), nameKey: keyOf(g('name')), source: g('source'), generatedOn: g('generatedOn'), sharedOn: g('sharedOn'), review: g('review'), reviewedOn: g('reviewedOn'), drf: g('drf'), owner: g('owner'), drfSubmittedOn: g('drfSubmittedOn'), drfDecidedOn: g('drfDecidedOn'), mql: !!fd.get('mql'), sql: !!fd.get('sql'), notes: g('notes') };
+    if (p.sql) p.mql = true;
+    if (p.drf !== 'none') { p.review = 'positive'; p.drfSubmittedOn ||= today(); p.reviewedOn ||= p.drfSubmittedOn; }
+    if (p.drf === 'none') { p.drfSubmittedOn = ''; p.drfDecidedOn = ''; }
+    if (p.review !== 'awaiting' && !p.reviewedOn) p.reviewedOn = today();
+    if (p.review !== 'awaiting') p.sharedOn ||= p.generatedOn;
+    closeLayer(); await mutate([id], () => p, 'Edited details');
+  };
+  $('#dwDel').onclick = async e => {
+    if (e.target.dataset.armed) { closeLayer(); try { await store.remove(id); refresh(); toast(`Deleted ${a.name}`); } catch (err) { toast('Could not delete: ' + err.message); } return; }
+    e.target.dataset.armed = 1; e.target.textContent = 'Click again to delete';
+  };
+}
+function closeLayer() { $('#layer').innerHTML = ''; }
+
+/* ---------- add accounts ---------- */
+function openAdd(drfMode = false) {
+  const l = $('#layer'), sources = sourcesList(), owners = ownersList();
+  l.innerHTML = `<div class="scrim" data-act="close"></div><div class="modal" role="dialog" aria-modal="true" aria-labelledby="adT">
+    <header><div><h2 id="adT">${drfMode ? 'Add DRF accounts' : 'Add accounts'}</h2><p class="small muted" style="margin:4px 0 0">One account per line. Paste a whole list from Excel or LinkedIn.</p></div><button class="x" data-act="close" aria-label="Close">×</button></header>
+    <form class="body" id="adF">
+      <label class="f"><span>Account names</span><textarea id="adN" rows="7" placeholder="Tata Electronics&#10;Weir Minerals India&#10;ACME Solar" required></textarea></label>
+      <div class="row"><label class="f"><span>Source</span><select id="adS">${opts(sources, 'Rahul')}</select></label>
+      <label class="f"><span>Generated on</span><input type="date" id="adD" value="${today()}" required></label></div>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="adSh" checked> Shared with sales</label>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="adDrf" ${drfMode ? 'checked' : ''}> Already sent for DRF (review = positive)</label>
+      <div class="row ${drfMode ? '' : 'hidden'}" id="adDrfRow"><label class="f"><span>DRF sent on</span><input type="date" id="adDD" value="${today()}"></label>
+        <label class="f"><span>Account owner</span><select id="adO">${opts(owners, '', 'Choose later')}</select></label></div>
+      <div id="adDup"></div>
+    </form>
+    <footer><button class="btn" type="button" data-act="close">Cancel</button><button class="btn primary" type="submit" form="adF" id="adGo">Add</button></footer></div>`;
+  const names = () => [...new Set($('#adN').value.split(/\n|\t/).map(s => s.replace(/^\s*\d+[.)]\s+/, '').trim()).filter(Boolean))];
+  const check = () => {
+    const ns = names(), byKey = new Map(S.accounts.map(a => [a.nameKey || keyOf(a.name), a]));
+    const d = ns.map(n => [n, byKey.get(keyOf(n))]).filter(x => x[1]);
+    $('#adDup').innerHTML = d.length ? `<div class="dup"><b>${plural(d.length, 'name')} already in the tracker</b> and will be skipped: ${d.slice(0, 8).map(([n, a]) => `${esc(n)} (${STAGE_PILL[stageOf(a)][1].toLowerCase()})`).join(', ')}${d.length > 8 ? '…' : ''}
+      <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="adKeep"> Add them again anyway</label></div>` : '';
+    const add = ns.length - (d.length && !$('#adKeep')?.checked ? d.length : 0);
+    $('#adGo').textContent = add ? `Add ${plural(add, 'account')}` : 'Add'; $('#adGo').disabled = !add;
+  };
+  $('#adN').oninput = check; l.addEventListener('change', e => { if (e.target.id === 'adKeep') check(); if (e.target.id === 'adDrf') $('#adDrfRow').classList.toggle('hidden', !e.target.checked); });
+  $('#adN').focus(); check();
+  $('#adF').onsubmit = async e => {
+    e.preventDefault();
+    const keep = $('#adKeep')?.checked, keys = new Set(S.accounts.map(a => a.nameKey || keyOf(a.name)));
+    const at = nowISO(), date = $('#adD').value || today(), shared = $('#adSh').checked, sent = $('#adDrf').checked, dd = $('#adDD').value || today();
+    const docs = names().filter(n => keep || !keys.has(keyOf(n))).map(n => ({
+      id: newId(), name: n, nameKey: keyOf(n), source: $('#adS').value, generatedOn: sent && dd < date ? dd : date, sharedOn: shared || sent ? date : '',
+      review: sent ? 'positive' : 'awaiting', reviewedOn: sent ? dd : '', owner: sent ? $('#adO').value : '', drf: sent ? 'pending' : 'none', drfSubmittedOn: sent ? dd : '', drfDecidedOn: '', mql: false, sql: false, notes: '',
+      createdAt: at, updatedAt: at, updatedBy: who(), history: [{ at, by: who(), text: sent ? 'Added and sent for DRF' : 'Added' + (shared ? ' and shared with sales' : '') }]
+    }));
+    if (!docs.length) return;
+    closeLayer();
+    try { await store.add(docs); refresh(); toast(`Added ${plural(docs.length, 'account')}`); } catch (err) { toast('Could not add: ' + err.message); }
+  };
+}
+
+/* ---------- reports ---------- */
+const PRESETS = [['8w', 'Last 8 weeks'], ['6m', 'Last 6 months'], ['q', 'This quarter'], ['ytd', 'This year'], ['custom', 'Custom']];
+function rptRange() {
+  const t = today(), R = ui.rpt;
+  if (R.preset === '8w') { let k = weekStart(t); for (let i = 0; i < 7; i++) k = weekStart(addDays(k, -1)); return [k, t]; }
+  if (R.preset === '6m') return [monthStart(addDays(monthStart(t), -150)), t];
+  if (R.preset === 'q') return [quarterStart(t), t];
+  if (R.preset === 'ytd') return [yearStart(t), t];
+  return [R.from || yearStart(t), R.to || t];
+}
+function groupRows(keyFn, f, t, labelFn) {
+  const m = new Map();
+  for (const a of S.accounts) {
+    const k = keyFn(a) || '—'; if (!m.has(k)) m.set(k, { k, gen: 0, rev: 0, pos: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 });
+    const r = m.get(k);
+    if (inR(a.generatedOn, f, t)) r.gen++;
+    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; if (a.review === 'positive') r.pos++; }
+    if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; r[{ approved: 'ap', rejected: 'rj', pending: 'pe' }[a.drf]]++; if (a.mql) r.mql++; if (a.sql) r.sql++; }
+  }
+  return [...m.values()].filter(r => r.gen || r.rev || r.drf).sort((a, b) => b.drf - a.drf || b.gen - a.gen);
+}
+let lastCsv = '';
+function periodRows(bs, g, target, cell, meter) {
+  const row = (b, cls, label) => `<tr class="${cls}"><td>${label}</td>${cell(b.gen, { field: 'generatedOn', from: b.from, to: b.to }, `Added ${b.lbl}`)}${cell(b.rev, { field: 'reviewedOn', from: b.from, to: b.to }, `Reviewed ${b.lbl}`)}<td class="r">${b.pos}</td><td class="r">${b.neg}</td><td class="r">${pctTxt(b.pos, b.rev)}</td>
+    <td class="r ${b.drf ? 'clk' : ''}" ${b.drf ? `data-act="goto" data-f='${esc(JSON.stringify({ field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-any' }))}' data-t="DRF sent ${esc(b.lbl)}"` : ''}>${b.drf}${meter(b.drf, b.tg)}</td>${cell(b.ap, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-approved' }, `DRF approved, sent ${b.lbl}`)}${cell(b.rj, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-rejected' }, `DRF rejected, sent ${b.lbl}`)}${cell(b.pe, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-pending' }, `DRF pending, sent ${b.lbl}`)}
+    <td class="r">${pctTxt(b.ap, b.ap + b.rj)}</td><td class="r">${b.mql}</td><td class="r">${b.sql}</td></tr>`;
+  const soFar = b => b.to < bucketEnd(b.key, g) ? ' <span class="muted small">(so far)</span>' : '';
+  if (g === 'month') return bs.slice().reverse().map(b => row({ ...b, tg: target, lbl: monthLabel(b.key) }, '', esc(monthLabel(b.key)) + soFar(b))).join('');
+  const byM = new Map(); bs.forEach(b => { const m = monthStart(b.key); if (!byM.has(m)) byM.set(m, []); byM.get(m).push(b); });
+  const keys = ['gen', 'rev', 'pos', 'neg', 'hold', 'drf', 'ap', 'rj', 'pe', 'mql', 'sql'];
+  return [...byM.entries()].reverse().map(([m, ws]) => {
+    const tot = { key: m, from: ws[0].from, to: ws[ws.length - 1].to, tg: tgt('month'), lbl: monthLabel(m) }; keys.forEach(k => tot[k] = ws.reduce((s, w) => s + w[k], 0));
+    return row(tot, 'mrow', `<b>${esc(monthLabel(m))}</b>`) + ws.map(b => row({ ...b, tg: target, lbl: `${monthLabel(m)} week ${weekNo(b.key)}` }, 'wrow', `Week ${weekNo(b.key)} <span class="muted small">${weekRange(b.key)}</span>${soFar(b)}`)).join('');
+  }).join('');
+}
+function renderTrends(v) {
+  const [f, t] = rptRange(), g = ui.rpt.grain, bs = buckets(f, t, g), tot = stats(f, t), target = tgt(g);
+  const srcRows = groupRows(a => a.source, f, t), ownRows = groupRows(a => a.owner || 'No owner', f, t);
+  const cell = (n, filt, title) => n ? `<td class="r clk" data-act="goto" data-f='${esc(JSON.stringify(filt))}' data-t="${esc(title || '')}">${n}</td>` : `<td class="r muted">0</td>`;
+  const meter = (n, tg) => tg ? `<span class="meter"><i class="${n >= tg ? 'hit' : ''}" style="width:${Math.min(100, n / tg * 100)}%"></i></span>` : '';
+  v.innerHTML = `<div class="view-h"><div><h1>Reports</h1><p>${fmt(f)} – ${fmt(t)} · ${tot.gen} generated, ${tot.rev} reviewed (${pctTxt(tot.pos, tot.rev)} positive), ${tot.drf} sent for DRF, ${tot.ap} approved (${pctTxt(tot.ap, tot.ap + tot.rj)} approval rate).</p></div>
+    <div class="row no-print" style="flex:0 0 auto"><button class="btn" type="button" data-act="csv-copy">Copy CSV</button><button class="btn" type="button" data-act="csv-dl">Download CSV</button><button class="btn" type="button" data-act="print">Print</button></div></div>
+    <div class="card no-print" style="margin-bottom:16px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;padding:12px 14px">
+      <div class="chips" role="group" aria-label="Date range">${PRESETS.map(([k, l]) => `<button class="chip" type="button" data-act="rpreset" data-v="${k}" aria-pressed="${k === ui.rpt.preset}">${l}</button>`).join('')}</div>
+      <div class="dates ${ui.rpt.preset === 'custom' ? '' : 'hidden'}" style="flex:1 1 260px"><input type="date" id="rFrom" value="${f}" aria-label="From"><span class="muted">to</span><input type="date" id="rTo" value="${t}" aria-label="To"></div>
+      <div class="seg" role="group" aria-label="Group by" style="margin-left:auto">${[['week', 'Weekly'], ['month', 'Monthly']].map(([k, l]) => `<button type="button" class="acc" data-act="rgrain" data-v="${k}" aria-pressed="${g === k}">${l}</button>`).join('')}</div></div>
+    <div class="grid g2">
+      <div class="card"><h2>DRF sent per ${g}</h2>${legendStack(target)}<div class="fig" id="rChart1"><svg role="img" aria-label="DRF sent per period by outcome"></svg></div></div>
+      <div class="card"><h2>Accounts generated vs positive reviews</h2><div class="legend"><span><i class="sw" style="background:var(--s1)"></i>Generated</span><span><i class="sw" style="background:var(--s2)"></i>Positive reviews</span></div><div class="fig" id="rChart2"><svg role="img" aria-label="Accounts generated and positive reviews per period"></svg></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h2>${g === 'week' ? 'Each month, week by week' : 'Month by month'}</h2><p class="small muted" style="margin:-6px 0 12px">Each count sits in the period its own date falls in: generated date, review date, DRF sent date. Click a number to see those accounts.</p>
+      <div class="tbl-wrap"><table class="rpt"><thead><tr><th>${g === 'week' ? 'Month / week' : 'Month'}</th><th class="r">Generated</th><th class="r">Reviewed</th><th class="r">Positive</th><th class="r">Negative</th><th class="r">Positive rate</th><th class="r">DRF sent</th><th class="r">Approved</th><th class="r">Rejected</th><th class="r">Pending</th><th class="r">Approval rate</th><th class="r">MQL</th><th class="r">SQL</th></tr></thead>
+      <tbody>${periodRows(bs, g, target, cell, meter)}</tbody>
+      <tfoot><tr><td>Total</td><td class="r">${tot.gen}</td><td class="r">${tot.rev}</td><td class="r">${tot.pos}</td><td class="r">${tot.neg}</td><td class="r">${pctTxt(tot.pos, tot.rev)}</td><td class="r">${tot.drf}</td><td class="r">${tot.ap}</td><td class="r">${tot.rj}</td><td class="r">${tot.pe}</td><td class="r">${pctTxt(tot.ap, tot.ap + tot.rj)}</td><td class="r">${tot.mql}</td><td class="r">${tot.sql}</td></tr></tfoot></table></div>
+      ${target ? `<p class="small muted" style="margin:10px 0 0">Bars in the DRF sent column fill toward the ${g}ly target of ${target}; green means the target was met.</p>` : ''}</div>
+    <div class="grid" style="margin-top:16px">
+      <div class="card"><h2>By source</h2><div class="tbl-wrap"><table class="rpt"><thead><tr><th>Source</th><th class="r">Generated</th><th class="r">Positive</th><th class="r">Positive rate</th><th class="r">DRF sent</th><th class="r">Approved</th><th class="r">Approval rate</th></tr></thead>
+        <tbody>${srcRows.map(r => `<tr><td>${esc(r.k)}</td>${cell(r.gen, { field: 'generatedOn', from: f, to: t, source: r.k })}<td class="r">${r.pos}</td><td class="r">${pctTxt(r.pos, r.rev)}</td>${cell(r.drf, { field: 'drfSubmittedOn', from: f, to: t, source: r.k, stage: 'drf-any' })}<td class="r">${r.ap}</td><td class="r">${pctTxt(r.ap, r.ap + r.rj)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No activity in this range</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h2>By account owner</h2><div class="tbl-wrap"><table class="rpt"><thead><tr><th>Owner</th><th class="r">DRF sent</th><th class="r">Approved</th><th class="r">Rejected</th><th class="r">Pending</th><th class="r">Approval rate</th><th class="r">MQL</th><th class="r">SQL</th></tr></thead>
+        <tbody>${ownRows.filter(r => r.drf).map(r => { const o = r.k === 'No owner' ? '__none' : r.k; return `<tr><td>${esc(r.k)}</td>${cell(r.drf, { field: 'drfSubmittedOn', from: f, to: t, owner: o, stage: 'drf-any' })}${cell(r.ap, { field: 'drfSubmittedOn', from: f, to: t, owner: o, stage: 'drf-approved' })}${cell(r.rj, { field: 'drfSubmittedOn', from: f, to: t, owner: o, stage: 'drf-rejected' })}${cell(r.pe, { field: 'drfSubmittedOn', from: f, to: t, owner: o, stage: 'drf-pending' })}<td class="r">${pctTxt(r.ap, r.ap + r.rj)}</td><td class="r">${r.mql}</td><td class="r">${r.sql}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No DRFs in this range</td></tr>'}</tbody></table></div></div>
+    </div>`;
+  stackChart($('#rChart1'), bs, target);
+  lineChart($('#rChart2'), bs, [{ key: 'gen', label: 'Generated', color: 'var(--s1)' }, { key: 'pos', label: 'Positive reviews', color: 'var(--s2)' }]);
+  const onDate = () => { ui.rpt.from = $('#rFrom').value; ui.rpt.to = $('#rTo').value; saveUi(); render(); };
+  $('#rFrom').onchange = onDate; $('#rTo').onchange = onDate;
+  // CSV
+  const q = x => /[",\n]/.test(String(x)) ? `"${String(x).replace(/"/g, '""')}"` : x;
+  const lines = [[`DRF Tracker report ${f} to ${t}`], [], [g === 'week' ? 'Week of' : 'Month', 'Generated', 'Reviewed', 'Positive', 'Negative', 'Positive rate', 'DRF sent', 'Approved', 'Rejected', 'Pending', 'Approval rate', 'MQL', 'SQL'],
+  ...bs.map(b => [b.key, b.gen, b.rev, b.pos, b.neg, pctTxt(b.pos, b.rev), b.drf, b.ap, b.rj, b.pe, pctTxt(b.ap, b.ap + b.rj), b.mql, b.sql]),
+  ['Total', tot.gen, tot.rev, tot.pos, tot.neg, pctTxt(tot.pos, tot.rev), tot.drf, tot.ap, tot.rj, tot.pe, pctTxt(tot.ap, tot.ap + tot.rj), tot.mql, tot.sql], [],
+  ['Source', 'Generated', 'Positive', 'Positive rate', 'DRF sent', 'Approved', 'Approval rate'], ...srcRows.map(r => [r.k, r.gen, r.pos, pctTxt(r.pos, r.rev), r.drf, r.ap, pctTxt(r.ap, r.ap + r.rj)]), [],
+  ['Owner', 'DRF sent', 'Approved', 'Rejected', 'Pending', 'Approval rate', 'MQL', 'SQL'], ...ownRows.filter(r => r.drf).map(r => [r.k, r.drf, r.ap, r.rj, r.pe, pctTxt(r.ap, r.ap + r.rj), r.mql, r.sql])];
+  lastCsv = lines.map(l => l.map(q).join(',')).join('\n');
+}
+function accountsCsv() {
+  const q = x => /[",\n]/.test(String(x ?? '')) ? `"${String(x).replace(/"/g, '""')}"` : (x ?? '');
+  return [['Account', 'Source', 'Generated on', 'Shared on', 'Sales review', 'Reviewed on', 'Owner', 'DRF status', 'DRF sent on', 'Decision on', 'MQL', 'SQL', 'Notes'],
+  ...S.accounts.slice().sort(sortBy('generatedOn')).map(a => [a.name, a.source, a.generatedOn, a.sharedOn, REVIEW[a.review], a.reviewedOn, a.owner, DRF[a.drf], a.drfSubmittedOn, a.drfDecidedOn, a.mql ? 'Yes' : '', a.sql ? 'Yes' : '', a.notes])].map(r => r.map(q).join(',')).join('\n');
+}
+async function copyText(t, what) { try { await navigator.clipboard.writeText(t); toast(`${what} copied. Paste it into Excel or Google Sheets.`); } catch { toast('Copy was blocked by the browser.'); } }
+function download(name, text, type = 'text/csv') {
+  try { const u = URL.createObjectURL(new Blob([text], { type })); const a = document.createElement('a'); a.href = u; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 2000); toast('Download started. If nothing appears, use Copy instead.'); }
+  catch { toast('Downloads are blocked here. Use Copy instead.'); }
+}
+
+/* ---------- weekly review ---------- */
+const decidedOn = a => a.drfDecidedOn || (a.drf === 'approved' || a.drf === 'rejected' ? a.drfSubmittedOn : '');
+function weekStats(f, t) {
+  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, sentPending: 0 };
+  for (const a of S.accounts) {
+    if (inR(a.generatedOn, f, t)) r.gen++;
+    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[a.review]]++; }
+    if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; if (a.drf === 'pending') r.sentPending++; }
+    if (inR(decidedOn(a), f, t)) { if (a.drf === 'approved') r.ap++; if (a.drf === 'rejected') r.rj++; }
+  }
+  return r;
+}
+const tabsHtml = () => `<div class="seg tabs no-print" role="tablist" aria-label="Report type">${[['weekly', 'Weekly review'], ['trends', 'Trends']].map(([k, l]) => `<button type="button" role="tab" class="acc" data-act="rtab" data-v="${k}" aria-pressed="${(ui.rpt.tab || 'weekly') === k}">${l}</button>`).join('')}</div>`;
+function renderReports(v) {
+  if ((ui.rpt.tab || 'weekly') === 'trends') renderTrends(v); else renderWeekly(v);
+  $('.view-h', v).insertAdjacentHTML('afterend', tabsHtml());
+}
+let lastSummary = '';
+function renderWeekly(v) {
+  const cur = weekStart(today()), k = ui.wk && ui.wk <= cur ? ui.wk : cur; ui.wk = k;
+  const e = weekEnd(k), to = e > today() ? today() : e, partial = e > today();
+  const pk = weekStart(addDays(k, -1)), pe = weekEnd(pk);
+  const w = weekStats(k, to), p = weekStats(pk, pe), tw = tgt('week');
+  const title = `Week ${weekNo(k)} · ${weekRange(k)} ${k.slice(0, 4)}`;
+  const delta = (a, b) => { const d = a - b; return d === 0 ? '<span class="muted">same</span>' : `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '▲' : '▼'} ${Math.abs(d)}</span>`; };
+  const metrics = [
+    ['Accounts added', w.gen, p.gen, '', { field: 'generatedOn', from: k, to }, 'accounts'],
+    ['Reviewed by sales', w.rev, p.rev, '', { field: 'reviewedOn', from: k, to }, 'accounts'],
+    ['Positive reviews', w.pos, p.pos, '', { field: 'reviewedOn', from: k, to, stage: '' }, 'accounts'],
+    ['Positive rate', pctTxt(w.pos, w.rev), pctTxt(p.pos, p.rev), '', null],
+    ['Sent for DRF', w.drf, p.drf, tw, { field: 'drfSubmittedOn', from: k, to, stage: 'drf-any' }, 'drf'],
+    ['DRF approved (decided this week)', w.ap, p.ap, '', null],
+    ['DRF rejected (decided this week)', w.rj, p.rj, '', null],
+    ['Approval rate of decisions', pctTxt(w.ap, w.ap + w.rj), pctTxt(p.ap, p.ap + p.rj), '', null]
+  ];
+  const decided = S.accounts.filter(a => inR(decidedOn(a), k, to) && (a.drf === 'approved' || a.drf === 'rejected')).sort((a, b) => a.drf.localeCompare(b.drf) || a.name.localeCompare(b.name));
+  const sent = S.accounts.filter(a => a.drf !== 'none' && inR(a.drfSubmittedOn, k, to)).sort(sortBy('drfSubmittedOn'));
+  // by owner (DRF activity) and by source (account activity) for the week
+  const own = new Map(), src = new Map();
+  for (const a of S.accounts) {
+    const o = a.owner || 'No owner';
+    const sentW = a.drf !== 'none' && inR(a.drfSubmittedOn, k, to), decW = inR(decidedOn(a), k, to);
+    if (sentW || decW) {
+      if (!own.has(o)) own.set(o, { k: o, sent: 0, ap: 0, rj: 0, pe: 0, open: 0 });
+      const r = own.get(o); if (sentW) { r.sent++; if (a.drf === 'pending') r.pe++; } if (decW && a.drf === 'approved') r.ap++; if (decW && a.drf === 'rejected') r.rj++;
+    }
+    const s = a.source || 'Not recorded', addW = inR(a.generatedOn, k, to), revW = a.review !== 'awaiting' && inR(a.reviewedOn, k, to);
+    if (addW || revW || sentW) {
+      if (!src.has(s)) src.set(s, { k: s, gen: 0, rev: 0, pos: 0, drf: 0 });
+      const r = src.get(s); if (addW) r.gen++; if (revW) { r.rev++; if (a.review === 'positive') r.pos++; } if (sentW) r.drf++;
+    }
+  }
+  for (const a of S.accounts) if (a.drf === 'pending' && own.has(a.owner || 'No owner')) own.get(a.owner || 'No owner').open++;
+  const ownRows = [...own.values()].sort((a, b) => b.sent - a.sent || b.ap - a.ap), srcRows = [...src.values()].sort((a, b) => b.gen - a.gen);
+  const pill = a => `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}${DRF[a.drf]}</span>`;
+  const nameBtn = a => `<button type="button" class="lnk" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button>`;
+  const weeks = []; { let x = cur; for (let i = 0; i < 26; i++) { weeks.push(x); x = weekStart(addDays(x, -1)); } }
+  if (!weeks.includes(k)) weeks.push(k);
+  const drfHit = tw ? (w.drf >= tw ? `<span class="pill ok">${ICON.ok}Target met</span>` : `<span class="pill warn">${ICON.warn}${tw - w.drf} short of target</span>`) : '';
+
+  v.innerHTML = `<div class="view-h"><div><h1>Reports</h1><p>${esc(title)}${partial ? ' (so far)' : ''}: ${w.gen} added, ${w.rev} reviewed, ${w.drf} sent for DRF${tw ? ` of ${tw}` : ''}, ${w.ap} approved and ${w.rj} rejected.</p></div>
+    <div class="row no-print"><button class="btn" type="button" data-act="wk-copy">Copy summary</button><button class="btn" type="button" data-act="print">Print</button></div></div>
+    <div class="monthbar no-print">
+      <button class="btn sm" type="button" data-act="wk" data-v="${pk}" aria-label="Previous week">‹</button>
+      <select data-chg="wk" aria-label="Week">${weeks.map(x => `<option value="${x}"${x === k ? ' selected' : ''}>Week ${weekNo(x)} · ${weekRange(x)} ${x.slice(0, 4)}</option>`).join('')}</select>
+      <button class="btn sm" type="button" data-act="wk" data-v="${addDays(e, 1)}" ${k >= cur ? 'disabled' : ''} aria-label="Next week">›</button>
+      ${k !== cur ? '<button class="btn sm" type="button" data-act="wk" data-v="">Back to this week</button>' : ''}
+    </div>
+    <div class="grid g-dash">
+      <div class="card"><h2>This week vs last week</h2><p class="small muted" style="margin:-6px 0 12px">Last week: Week ${weekNo(pk)} · ${weekRange(pk)}. Decisions count in the week they were marked.</p>
+        <div class="tbl-wrap"><table class="rpt score"><thead><tr><th></th><th class="r">This week</th><th class="r">Last week</th><th class="r">Change</th><th class="r">Target</th></tr></thead><tbody>
+        ${metrics.map(([l, a, b, t, F, kind]) => `<tr><td>${l}</td><td class="r big ${F && a ? 'clk' : ''}" ${F && a ? `data-act="goto" data-f='${esc(JSON.stringify(F))}' data-t="${esc(l + ', ' + title)}"` : ''}>${a}</td><td class="r">${b}</td><td class="r">${typeof a === 'number' ? delta(a, b) : ''}</td><td class="r">${t || ''}</td></tr>`).join('')}
+        </tbody></table></div>${drfHit ? `<p style="margin:12px 0 0">${drfHit}</p>` : ''}</div>
+      <div class="card"><h2>Decisions made this week</h2>
+        ${decided.length ? `<div class="tbl-wrap"><table class="rpt"><thead><tr><th>Account</th><th>Outcome</th><th>Owner</th><th class="r">Sent on</th></tr></thead><tbody>${decided.map(a => `<tr><td>${nameBtn(a)}</td><td>${pill(a)}</td><td>${esc(a.owner || '—')}</td><td class="r">${fmtShort(a.drfSubmittedOn)}</td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">No DRFs were approved or rejected this week.</p>'}
+        <h3 style="margin:18px 0 8px">Sent for DRF this week (${sent.length})</h3>
+        ${sent.length ? `<div class="tbl-wrap"><table class="rpt"><thead><tr><th>Account</th><th>Owner</th><th>Status now</th><th class="r">Sent on</th></tr></thead><tbody>${sent.map(a => `<tr><td>${nameBtn(a)}</td><td>${esc(a.owner || '—')}</td><td>${pill(a)}</td><td class="r">${fmtShort(a.drfSubmittedOn)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted small">None sent this week.</p>'}
+      </div>
+    </div>
+    <div class="grid g2" style="margin-top:16px">
+      <div class="card"><h2>By account owner</h2><p class="small muted" style="margin:-6px 0 12px">DRFs sent and decided this week, plus everything still pending with them.</p>
+        <div class="tbl-wrap"><table class="rpt"><thead><tr><th>Owner</th><th class="r">Sent</th><th class="r">Approved</th><th class="r">Rejected</th><th class="r">All pending</th></tr></thead><tbody>
+        ${ownRows.map(r => `<tr><td>${esc(r.k)}</td><td class="r">${r.sent}</td><td class="r">${r.ap}</td><td class="r">${r.rj}</td><td class="r clk" data-act="goto" data-f='${esc(JSON.stringify({ stage: 'drf-pending', owner: r.k === 'No owner' ? '__none' : r.k }))}' data-t="${esc('DRF pending with ' + r.k)}">${r.open}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No DRF activity this week</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h2>By source</h2><p class="small muted" style="margin:-6px 0 12px">Accounts added, reviewed and sent for DRF this week, by where they came from.</p>
+        <div class="tbl-wrap"><table class="rpt"><thead><tr><th>Source</th><th class="r">Added</th><th class="r">Reviewed</th><th class="r">Positive</th><th class="r">Positive rate</th><th class="r">Sent for DRF</th></tr></thead><tbody>
+        ${srcRows.map(r => `<tr><td>${esc(r.k)}</td><td class="r">${r.gen}</td><td class="r">${r.rev}</td><td class="r">${r.pos}</td><td class="r">${pctTxt(r.pos, r.rev)}</td><td class="r">${r.drf}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">No account activity this week</td></tr>'}</tbody></table></div></div>
+    </div>`;
+  const ap = decided.filter(a => a.drf === 'approved'), rj = decided.filter(a => a.drf === 'rejected');
+  lastSummary = [`DRF weekly review – ${title}${partial ? ' (so far)' : ''}`, '',
+    `Accounts added: ${w.gen} (last week ${p.gen})`,
+    `Reviewed by sales: ${w.rev}, ${w.pos} positive (${pctTxt(w.pos, w.rev)})`,
+    `Sent for DRF: ${w.drf}${tw ? ` / target ${tw}` : ''} (last week ${p.drf})`,
+    `Decisions: ${w.ap} approved, ${w.rj} rejected`,
+    ...(ap.length ? ['', 'Approved:', ...ap.map(a => `• ${a.name}${a.owner ? ' (' + a.owner + ')' : ''}`)] : []),
+    ...(rj.length ? ['', 'Rejected:', ...rj.map(a => `• ${a.name}${a.owner ? ' (' + a.owner + ')' : ''}`)] : []),
+    ...(ownRows.length ? ['', 'By owner (sent / approved / rejected / all pending):', ...ownRows.map(r => `• ${r.k}: ${r.sent} / ${r.ap} / ${r.rj} / ${r.open}`)] : [])].join('\n');
+}
+
+/* ---------- settings ---------- */
+function renderSettings(v) {
+  const st = S.settings, fb = S.mode === 'firebase';
+  const listEd = (k, label) => `<div class="card"><h2>${label}</h2><div class="set-list">${st[k].map((x, i) => `<span class="pill">${esc(x)}<button type="button" data-act="set-del" data-k="${k}" data-i="${i}" aria-label="Remove ${esc(x)}">×</button></span>`).join('')}</div>
+    <form class="row" data-add="${k}" style="margin-top:12px"><input type="text" placeholder="Add ${label.toLowerCase().replace(/s$/, '')}" aria-label="New ${label}"><button class="btn" type="submit" style="flex:0 0 auto">Add</button></form></div>`;
+  v.innerHTML = `<div class="view-h"><div><h1>Settings</h1><p>Where your data lives, your team lists and your targets.</p></div></div>
+  <div class="grid g2">
+    <div class="card"><h2>Data storage</h2>${fb
+      ? `<p><span class="pill ok">${ICON.ok}Connected to Firebase</span></p><p class="small">Project <code>${esc(S.fbProject)}</code> · signed in as <b>${esc(S.user?.email)}</b>. Every change saves to Firestore and shows up for the whole team instantly.</p>
+         <div class="row"><button class="btn" type="button" data-act="signout" style="flex:0 0 auto">Sign out</button>${!window.FIREBASE_CONFIG ? '<button class="btn ghost" type="button" data-act="fb-disconnect" style="flex:0 0 auto">Disconnect this browser</button>' : ''}</div>
+         ${S.accounts.length ? '' : `<div class="note" style="margin-top:12px">Your Firestore is empty. ${window.DRF_SEED ? `<button class="btn sm primary" type="button" data-act="seed-fb">Upload the Progress.xlsx data (${window.DRF_SEED.rows.length} accounts)</button>` : `To load your Progress.xlsx data, choose <code>progress-data.json</code> from the tracker folder:<br><input type="file" id="seedFile" accept=".json,application/json" style="margin-top:8px">`}</div>`}`
+      : `<p><span class="pill warn">${ICON.warn}Demo mode</span></p><p class="small">Data is saved only in this browser, so your team can't see it yet. Connect Firebase to share one live tracker. The setup guide in <code>SETUP.md</code> walks you through it in about 15 minutes.</p>
+         <label class="f"><span>Paste your Firebase config</span><textarea id="cfgT" rows="6" placeholder='{ apiKey: "AIza…", authDomain: "…", projectId: "…", appId: "…" }'></textarea></label>
+         <div class="row" style="margin-top:8px"><button class="btn primary" type="button" data-act="fb-connect" style="flex:0 0 auto">Connect Firebase</button></div>
+         <p class="small muted">The config isn't secret: Firebase security rules and team logins protect your data.</p>`}</div>
+    ${fb ? `<div class="card"><h2>Team</h2><p class="small muted">People who can sign in and see the tracker. They sign in with Google, or create a login with their work email.</p>
+      <div class="set-list"><span class="pill">${esc(OWNER())} · owner</span>${(S.team || []).map(e => `<span class="pill">${esc(e)}${isOwner() ? `<button type="button" data-act="team-del" data-e="${esc(e)}" aria-label="Remove ${esc(e)}">×</button>` : ''}</span>`).join('')}</div>
+      ${isOwner() ? `<form class="row" id="teamF" style="margin-top:12px"><input type="email" placeholder="teammate@kaizenat.com" aria-label="Teammate email" required><button class="btn" type="submit" style="flex:0 0 auto">Add to team</button></form>
+      <p class="small muted" style="margin:8px 0 0">Then send them the tracker link: <code>${esc(location.origin)}</code></p>` : '<p class="small muted">Only the owner can add or remove people.</p>'}</div>` : ''}
+    <div class="card"><h2>Targets</h2><form id="tgtF" class="row">
+      <label class="f"><span>DRF per week</span><input type="number" min="0" name="week" value="${st.targets.week}"></label>
+      <label class="f"><span>DRF per month</span><input type="number" min="0" name="month" value="${st.targets.month}"></label>
+      <label class="f"><span>DRF per quarter</span><input type="number" min="0" name="quarter" value="${st.targets.quarter}"></label>
+      <button class="btn" type="submit" style="flex:0 0 auto">Save targets</button></form></div>
+    ${listEd('owners', 'Account owners')}
+    ${listEd('sources', 'Sources')}
+    <div class="card"><h2>Backup &amp; data</h2><p class="small muted">${S.accounts.length} accounts. Keep a backup before big changes.</p>
+      <div class="row"><button class="btn" type="button" data-act="bk-dl" style="flex:0 0 auto">Download backup (JSON)</button><button class="btn" type="button" data-act="bk-copy" style="flex:0 0 auto">Copy all as CSV</button></div>
+      ${fb ? '' : `<div class="row" style="margin-top:10px"><button class="btn danger" type="button" data-act="reset-demo" style="flex:0 0 auto">Reset to the Progress.xlsx data</button></div>`}</div>
+    <div class="card"><h2>How the pipeline works</h2><ol class="small" style="margin:0;padding-left:18px;display:grid;gap:4px">
+      <li><b>Generated</b>: marketing adds accounts with their source.</li><li><b>With sales</b>: accounts shared for review.</li>
+      <li><b>Sales review</b>: Positive, Negative or On hold.</li><li><b>Shortlisted</b>: positive accounts waiting to be sent for DRF.</li>
+      <li><b>DRF</b>: Pending → Approved or Rejected, with the sales account owner.</li><li><b>MQL / SQL</b>: flags on approved accounts.</li></ol></div>
+  </div>`;
+  const sf = $('#seedFile', v); if (sf) sf.onchange = async () => {
+    try { const Sd = JSON.parse(await sf.files[0].text()); if (!Array.isArray(Sd.rows)) throw new Error('not a tracker data file'); await store.add(fromSeed(Sd)); toast(`Uploaded ${Sd.rows.length} accounts`); }
+    catch (err) { toast('Could not import: ' + err.message); }
+  };
+  const tf = $('#teamF', v); if (tf) tf.onsubmit = async e => {
+    e.preventDefault(); const em = tf.querySelector('input').value.trim().toLowerCase(); if (!em) return;
+    try { await FirebaseStore.addTeam(em); tf.reset(); toast(`Added ${em}`); } catch (x) { toast('Could not add: ' + x.message); }
+  };
+  $('#tgtF').onsubmit = async e => { e.preventDefault(); const fd = new FormData(e.target); await saveSettings({ ...st, targets: { week: +fd.get('week') || 0, month: +fd.get('month') || 0, quarter: +fd.get('quarter') || 0 } }); toast('Targets saved'); };
+  $$('form[data-add]', v).forEach(fm => fm.onsubmit = async e => {
+    e.preventDefault(); const k = fm.dataset.add, val = fm.querySelector('input').value.trim(); if (!val || st[k].includes(val)) return;
+    await saveSettings({ ...st, [k]: [...st[k], val] });
+  });
+}
+async function saveSettings(st) { try { await store.saveSettings(st); render(); } catch (e) { toast('Could not save settings: ' + e.message); } }
+function parseConfig(txt) {
+  const m = txt.match(/\{[\s\S]*\}/); if (!m) throw new Error('No { … } block found');
+  const json = m[0].replace(/\/\/.*$/gm, '').replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/'([^']*)'/g, '"$1"').replace(/,\s*([}\]])/g, '$1');
+  const c = JSON.parse(json); if (!c.apiKey || !c.projectId) throw new Error('apiKey and projectId are required'); return c;
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const A = el.dataset.act, id = el.dataset.id;
+  switch (A) {
+    case 'open': openDrawer(id); break;
+    case 'close': closeLayer(); break;
+    case 'drf': act.drf([id], el.dataset.v); break;
+    case 'flag': act.flag(id, el.dataset.f); break;
+    case 'period': ui.dash = el.dataset.v; saveUi(); render(); break;
+    case 'goto': {
+      const F = JSON.parse(el.dataset.f), kind = F.field === 'drfSubmittedOn' || /^drf|approved|stale/.test(F.stage || '') ? 'drf' : 'accounts';
+      ui.list[kind] = { title: el.dataset.t || 'Selected accounts', F }; ui.q[kind] = '';
+      const sq = $(`#v-${kind} .sq`); if (sq) sq.value = '';
+      if (location.hash === '#' + kind) render(); else location.hash = '#' + kind; break;
+    }
+    case 'list-close': { const k = el.dataset.k; ui.list[k] = null; ui.q[k] = ''; const sq = $(`#v-${k} .sq`); if (sq) sq.value = ''; render(); break; }
+    case 'mon': ui.month[el.dataset.k] = el.dataset.v; render(); break;
+    case 'rev': { const a = S.accounts.find(x => x.id === id); if (a) act.review([id], a.review === el.dataset.v ? 'awaiting' : el.dataset.v); break; }
+    case 'add-accounts': openAdd(false); break;
+    case 'add-drf': openAdd(true); break;
+    case 'rpreset': ui.rpt.preset = el.dataset.v; if (el.dataset.v === '8w') ui.rpt.grain = 'week'; if (['6m', 'ytd'].includes(el.dataset.v)) ui.rpt.grain = 'month'; saveUi(); render(); break;
+    case 'rtab': ui.rpt.tab = el.dataset.v; saveUi(); render(); break;
+    case 'wk': ui.wk = el.dataset.v; render(); break;
+    case 'wk-copy': copyText(lastSummary, 'Weekly summary'); break;
+    case 'rgrain': ui.rpt.grain = el.dataset.v; saveUi(); render(); break;
+    case 'csv-copy': copyText(lastCsv, 'Report'); break;
+    case 'csv-dl': download(`drf-report-${today()}.csv`, lastCsv); break;
+    case 'print': try { window.print(); } catch { toast('Printing is blocked here. Open the tracker in its own tab to print.'); } break;
+    case 'set-del': { const k = el.dataset.k, i = +el.dataset.i; await saveSettings({ ...S.settings, [k]: S.settings[k].filter((_, j) => j !== i) }); break; }
+    case 'bk-dl': download(`drf-backup-${today()}.json`, JSON.stringify({ exportedAt: nowISO(), settings: S.settings, accounts: S.accounts }, null, 1), 'application/json'); break;
+    case 'bk-copy': copyText(accountsCsv(), 'All accounts'); break;
+    case 'reset-demo':
+      if (!el.dataset.armed) { el.dataset.armed = 1; el.textContent = 'Click again: this replaces all demo data'; break; }
+      await store.replaceAll(fromSeed()); refresh(); toast('Demo data reset to the Progress.xlsx import'); break;
+    case 'seed-fb':
+      el.disabled = true; el.textContent = 'Uploading…';
+      try { await store.add(fromSeed()); toast('Uploaded the Progress.xlsx data'); } catch (err) { toast('Upload failed: ' + err.message); el.disabled = false; }
+      break;
+    case 'fb-connect':
+      try { const c = parseConfig($('#cfgT').value); LS.set(K_CFG, c); toast('Saved. Connecting…'); setTimeout(() => location.reload(), 600); }
+      catch (err) { toast('That config could not be read: ' + err.message); }
+      break;
+    case 'fb-disconnect': LS.del(K_CFG); location.reload(); break;
+    case 'signout': FirebaseStore.signOut(); break;
+    case 'team-del': if (!el.dataset.armed) { el.dataset.armed = 1; el.textContent = 'remove?'; break; } try { await FirebaseStore.removeTeam(el.dataset.e); toast('Removed ' + el.dataset.e); } catch (x) { toast(x.message); } break;
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target.closest('[data-chg]'); if (!el) return;
+  const C = el.dataset.chg, id = el.dataset.id;
+  if (C === 'review') act.review([id], el.value);
+  else if (C === 'owner') act.owner([id], el.value);
+  else if (C === 'wk') { ui.wk = el.value; render(); }
+  else if (C === 'mon') { ui.month[el.dataset.k] = el.value; render(); }
+});
+$('#addBtn').onclick = () => openAdd(ui.view === 'drf');
+$('#modeBadge').onclick = () => { location.hash = '#settings'; };
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#layer').innerHTML) { closeLayer(); return; }
+  if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) || $('#layer').innerHTML) return;
+  if (e.key === '/' && (ui.view === 'accounts' || ui.view === 'drf')) { e.preventDefault(); $(`#v-${ui.view} .sq`)?.focus(); }
+  if (e.key === 'n' && !(S.mode === 'firebase' && !S.user)) { e.preventDefault(); openAdd(ui.view === 'drf'); }
+});
+addEventListener('hashchange', route);
+
+/* ---------- boot ---------- */
+(async () => {
+  const cfg = window.FIREBASE_CONFIG || LS.get(K_CFG);
+  ui.view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dashboard';
+  if (cfg && cfg.apiKey) {
+    try { store = FirebaseStore; await FirebaseStore.init(cfg); render(); return; }
+    catch (err) { console.error(err); store = LocalStore; toast('Could not reach Firebase from here, so you are seeing demo data. (' + err.message + ')'); }
+  }
+  await LocalStore.init();
+})();
+}

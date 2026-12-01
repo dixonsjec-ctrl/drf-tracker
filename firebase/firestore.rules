@@ -1,0 +1,36 @@
+rules_version = '2';
+
+// DRF Tracker security rules.
+// - The owner can always get in and is the only one who can change the team list.
+// - Everyone else must have a verified email that the owner added under Settings → Team.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function email() {
+      return request.auth.token.email.lower();
+    }
+    function isOwner() {
+      return signedIn() && email() == 'dixonsjec@gmail.com';
+    }
+    function isTeam() {
+      return isOwner() || (signedIn() && exists(/databases/$(database)/documents/team/$(email())));
+    }
+
+    match /accounts/{accountId} {
+      allow read, write: if isTeam();
+    }
+    match /meta/{docId} {
+      allow read, write: if isTeam();
+    }
+    match /team/{memberEmail} {
+      allow read: if isTeam();
+      allow write: if isOwner();
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
