@@ -16,10 +16,16 @@ const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct
 const fmt = s => { if (!s) return ''; const d = D(s); return `${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()}`; };
 const fmtShort = s => { if (!s) return '—'; const d = D(s); return `${d.getDate()} ${MON[d.getMonth()]}`; };
 // Weeks are counted inside each month, like the Excel sheet: W1 = 1–7, W2 = 8–14, W3 = 15–21, W4 = 22–28, W5 = 29–end.
-const weekStart = s => { const d = +s.slice(8, 10); return s.slice(0, 8) + pad(d >= 29 ? 29 : 1 + 7 * Math.floor((d - 1) / 7)); };
-const weekNo = s => Math.min(5, Math.floor((+s.slice(8, 10) - 1) / 7) + 1);
+// Weeks run Monday–Sunday inside each month, like the Weekly Update sheet. Week 1 starts on the 1st.
+const weekStart = s => {
+  const ms = s.slice(0, 8) + '01', m = addDays(s, -((D(s).getDay() + 6) % 7)), d1 = D(ms).getDay();
+  if (m <= ms) return ms;
+  if ((d1 === 6 || d1 === 0) && m <= addDays(ms, d1 === 6 ? 2 : 1)) return ms; // a month starting on a weekend folds it into Week 1
+  return m;
+};
+const weekNo = s => { let n = 1, k = s.slice(0, 8) + '01'; while (weekEnd(k) < s) { k = addDays(weekEnd(k), 1); n++; } return n; };
 const monthEnd = s => { const d = D(s); return iso(new Date(d.getFullYear(), d.getMonth() + 1, 0)); };
-const weekEnd = k => +k.slice(8, 10) >= 29 ? monthEnd(k) : addDays(k, 6);
+const weekEnd = k => { const dk = D(k).getDay(); let sun = addDays(k, 6 - (dk + 6) % 7); if (k.endsWith('-01') && (dk === 6 || dk === 0)) sun = addDays(sun, 7); const me = monthEnd(k); return sun > me ? me : sun; };
 const weekRange = k => { const e = weekEnd(k); return `${+k.slice(8, 10)}–${+e.slice(8, 10)} ${MON[+k.slice(5, 7) - 1]}`; };
 const monthLabel = k => `${['January','February','March','April','May','June','July','August','September','October','November','December'][+k.slice(5, 7) - 1]} ${k.slice(0, 4)}`;
 const monthStart = s => s.slice(0, 8) + '01';
@@ -49,11 +55,14 @@ const K_DATA = 'drf-tracker:demo:v1', K_SET = 'drf-tracker:demo-settings:v1', K_
 /* ---------- vocabulary ---------- */
 const REVIEW = { awaiting: 'Awaiting review', positive: 'Positive', negative: 'Negative', hold: 'On hold' };
 const DRF = { none: 'Not sent', pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
-const STAGES = [['new', 'New (not shared)'], ['with-sales', 'With sales'], ['shortlisted', 'Shortlisted for DRF'], ['dropped', 'Not a fit'], ['drf-pending', 'DRF pending'], ['drf-approved', 'DRF approved'], ['drf-rejected', 'DRF rejected'], ['drf-any', 'Any DRF submitted'], ['approved-no-mql', 'Approved, not MQL'], ['stale-pending', 'DRF pending 30+ days']];
-const stageOf = a => a.drf && a.drf !== 'none' ? 'drf-' + a.drf : a.review === 'positive' ? 'shortlisted' : a.review === 'negative' ? 'dropped' : !a.sharedOn ? 'new' : 'with-sales';
+const STAGES = [['won', 'Won'], ['sql', 'SQL'], ['mql', 'MQL'], ['new', 'New (not shared)'], ['with-sales', 'With sales'], ['shortlisted', 'Shortlisted for DRF'], ['dropped', 'Not a fit'], ['drf-pending', 'DRF pending'], ['drf-approved', 'DRF approved'], ['drf-rejected', 'DRF rejected'], ['drf-any', 'Any DRF submitted'], ['approved-no-mql', 'Approved, not MQL'], ['stale-pending', 'DRF pending 30+ days']];
+const stageOf = a => a.won ? 'won' : a.sql ? 'sql' : a.mql ? 'mql' : a.drf && a.drf !== 'none' ? 'drf-' + a.drf : a.review === 'positive' ? 'shortlisted' : a.review === 'negative' ? 'dropped' : !a.sharedOn ? 'new' : 'with-sales';
 const matchStage = (a, s) => {
   if (!s) return true;
   if (s === 'drf-any') return a.drf !== 'none';
+  if (s.startsWith('now:')) return stageOf(a) === s.slice(4);
+  if (s.startsWith('drf-') && s !== 'drf-any') return a.drf === s.slice(4);
+  if (s === 'mql') return !!a.mql; if (s === 'sql') return !!a.sql; if (s === 'won') return !!a.won;
   if (s === 'approved-no-mql') return a.drf === 'approved' && !a.mql;
   if (s === 'stale-pending') return a.drf === 'pending' && a.drfSubmittedOn && a.drfSubmittedOn <= addDays(today(), -30);
   return stageOf(a) === s;
@@ -63,7 +72,7 @@ const ICON = {
   bad: '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="2"/></svg>',
   warn: '<svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 3.7V6l1.5 1" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>'
 };
-const STAGE_PILL = { 'drf-approved': ['ok', 'DRF approved'], 'drf-rejected': ['bad', 'DRF rejected'], 'drf-pending': ['warn', 'DRF pending'], shortlisted: ['acc', 'Shortlisted'], dropped: ['', 'Not a fit'], 'with-sales': ['', 'With sales'], new: ['', 'New'] };
+const STAGE_PILL = { won: ['ok', 'Won'], sql: ['acc', 'SQL'], mql: ['acc', 'MQL'], 'drf-approved': ['ok', 'DRF approved'], 'drf-rejected': ['bad', 'DRF rejected'], 'drf-pending': ['warn', 'DRF pending'], shortlisted: ['acc', 'Shortlisted'], dropped: ['', 'Not a fit'], 'with-sales': ['', 'With sales'], new: ['', 'New'] };
 const stagePill = a => { const [c, l] = STAGE_PILL[stageOf(a)]; return `<span class="pill ${c}">${ICON[c] || ''}${l}</span>`; };
 const COLORS = { approved: 'var(--ok)', pending: 'var(--warn)', rejected: 'var(--bad)' };
 
@@ -96,6 +105,14 @@ function fromSeed(Sd = window.DRF_SEED) {
       createdAt: at, updatedAt: at, updatedBy: 'Import', history: [{ at, by: 'Import', text: 'Imported from Progress.xlsx' }]
     };
   });
+}
+
+/* ---------- listings: every time an account is put in front of sales ---------- */
+const listingsOf = a => Array.isArray(a.listings) ? a.listings : (a.generatedOn && a.source !== 'Not recorded' ? [{ on: a.generatedOn, source: a.source, review: a.review || 'awaiting' }] : []);
+function reviewSummary(ls, a) {
+  const done = ls.filter(l => l.review !== 'awaiting').sort((x, y) => x.on < y.on ? -1 : 1), last = done[done.length - 1];
+  const review = a.drf && a.drf !== 'none' ? 'positive' : last ? last.review : 'awaiting';
+  return { review, reviewedOn: last ? last.on : (a.drf && a.drf !== 'none' ? a.reviewedOn || a.drfSubmittedOn : '') };
 }
 
 /* ---------- stores ---------- */
@@ -228,8 +245,16 @@ const act = {
   owner: (ids, o) => mutate(ids, () => ({ owner: o }), `Owner → ${o || 'none'}`),
   flag: (id, f) => {
     const a = S.accounts.find(x => x.id === id); if (!a) return;
-    const v = !a[f];
-    return mutate([id], x => f === 'sql' ? { sql: v, mql: v ? true : x.mql } : { mql: v, sql: v ? x.sql : false }, `${f.toUpperCase()} ${v ? 'on' : 'off'}`);
+    const v = !a[f], t = today(), on = k => a[k + 'On'] || t;
+    const p = f === 'won' ? { won: v, wonOn: v ? on('won') : '' }
+      : f === 'sql' ? { sql: v, sqlOn: v ? on('sql') : '', ...(v && !a.mql ? { mql: true, mqlOn: t } : {}) }
+        : { mql: v, mqlOn: v ? on('mql') : '', ...(!v ? { sql: false, sqlOn: '', won: false, wonOn: '' } : {}) };
+    return mutate([id], () => p, `${f === 'won' ? 'Won' : f.toUpperCase()} ${v ? 'on' : 'off'}`);
+  },
+  listReview: (id, i, v) => {
+    const a = S.accounts.find(x => x.id === id); if (!a) return;
+    const ls = listingsOf(a).map((l, j) => j === +i ? { ...l, review: l.review === v ? 'awaiting' : v } : l);
+    return mutate([id], x => ({ listings: ls, ...reviewSummary(ls, x), sharedOn: x.sharedOn || today() }), `Sales review → ${REVIEW[ls[+i].review]}`);
   }
 };
 
@@ -237,8 +262,7 @@ const act = {
 function stats(f, t, list = S.accounts) {
   const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 };
   for (const a of list) {
-    if (inR(a.generatedOn, f, t)) r.gen++;
-    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[a.review]]++; }
+    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[l.review]]++; } }
     if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; r[{ approved: 'ap', rejected: 'rj', pending: 'pe' }[a.drf]]++; if (a.mql) r.mql++; if (a.sql) r.sql++; }
   }
   return r;
@@ -491,31 +515,41 @@ function monthsWithData(field) {
   for (const a of S.accounts) if (a[field]) set.add(monthStart(a[field]));
   return [...set].sort().reverse();
 }
-const reviewSeg = a => `<span class="seg">${[['positive', 'Positive', 'a'], ['negative', 'Negative', 'r'], ['hold', 'On hold', 'p']].map(([k, l, c]) => `<button type="button" class="${c}" data-act="rev" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.review === k}">${l}</button>`).join('')}</span>`;
+const reviewSeg = (a, i, cur) => `<span class="seg">${[['positive', 'Positive', 'a'], ['negative', 'Negative', 'r'], ['hold', 'On hold', 'p']].map(([k, l, c]) => `<button type="button" class="${c}" data-act="lrev" data-id="${esc(a.id)}" data-i="${i}" data-v="${k}" aria-pressed="${cur === k}">${l}</button>`).join('')}</span>`;
 const drfSeg = a => `<span class="seg">${['pending', 'approved', 'rejected'].map(k => `<button type="button" class="${k[0]}" data-act="drf" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.drf === k}">${DRF[k]}</button>`).join('')}</span>`;
 const drfNext = a => a.drf !== 'none' ? `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}DRF ${DRF[a.drf].toLowerCase()}</span>`
   : a.review === 'positive' ? `<button class="btn sm primary" type="button" data-act="drf" data-id="${esc(a.id)}" data-v="pending">Send for DRF</button>` : '<span class="muted small">—</span>';
-function accTable(list, withDate) {
-  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Source</th><th>${withDate ? 'Added' : 'Added'}</th><th>Sales review</th><th>DRF</th></tr></thead><tbody>${list.map((a, i) => `<tr>
-    <td class="r muted">${i + 1}</td>
-    <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
-    <td data-l="Source">${esc(a.source)}</td>
-    <td data-l="Added" class="num">${fmtShort(a.generatedOn)}</td>
-    <td data-l="Review">${reviewSeg(a)}</td>
-    <td data-l="DRF">${drfNext(a)}</td></tr>`).join('')}</tbody></table></div>`;
+// rows: [{a, l (listing), i (listing index)}]
+function accTable(rows) {
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Source</th><th>Added</th><th>Sales review</th><th>Now</th></tr></thead><tbody>${rows.map(({ a, l, i }, n) => {
+    const times = listingsOf(a).length;
+    return `<tr>
+    <td class="r muted">${n + 1}</td>
+    <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button>${times > 1 ? `<span class="src">Listed ${times}× · see journey</span>` : a.description ? `<span class="src">${esc(a.description.length > 70 ? a.description.slice(0, 68) + '…' : a.description)}</span>` : ''}</td>
+    <td data-l="Source">${esc(l ? l.source : a.source)}</td>
+    <td data-l="Added" class="num">${fmtShort(l ? l.on : a.generatedOn)}</td>
+    <td data-l="Review">${l ? reviewSeg(a, i, l.review) : `<span class="pill">${esc(REVIEW[a.review] || '')}</span>`}</td>
+    <td data-l="Now">${['won', 'sql', 'mql'].includes(stageOf(a)) ? stagePill(a) : drfNext(a)}</td></tr>`;
+  }).join('')}</tbody></table></div>`;
 }
+const flagBtns = a => `<span style="display:inline-flex;gap:4px">${[['mql', 'MQL'], ['sql', 'SQL'], ['won', 'Won']].map(([f, l]) => `<button type="button" class="flag" data-act="flag" data-f="${f}" data-id="${esc(a.id)}" aria-pressed="${!!a[f]}" title="${a[f + 'On'] ? l + ' on ' + fmt(a[f + 'On']) : ''}">${l}</button>`).join('')}</span>`;
 function drfTable(list) {
   const owners = ownersList();
-  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL / Won</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
     <td class="r muted">${i + 1}</td>
     <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
     <td data-l="Sent on" class="num">${fmtShort(a.drfSubmittedOn)}</td>
     <td data-l="Owner"><select class="inl" data-chg="owner" data-id="${esc(a.id)}" aria-label="Account owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, 'Choose…')}</select></td>
     <td data-l="Status">${drfSeg(a)}</td>
-    <td data-l="MQL / SQL"><span style="display:inline-flex;gap:4px"><button type="button" class="flag" data-act="flag" data-f="mql" data-id="${esc(a.id)}" aria-pressed="${!!a.mql}">MQL</button><button type="button" class="flag" data-act="flag" data-f="sql" data-id="${esc(a.id)}" aria-pressed="${!!a.sql}">SQL</button></span></td>
+    <td data-l="Progress">${flagBtns(a)}</td>
     <td data-l="Notes" class="note-c"><button type="button" data-act="open" data-id="${esc(a.id)}" title="${esc(a.notes)}">${a.notes ? esc(a.notes.length > 60 ? a.notes.slice(0, 58) + '…' : a.notes) : '<span class="muted">Add note</span>'}</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 const sortBy = field => (a, b) => (a[field] || '') < (b[field] || '') ? -1 : (a[field] || '') > (b[field] || '') ? 1 : a.name.localeCompare(b.name);
+function listingRows(f, t) {
+  const rows = [];
+  for (const a of S.accounts) listingsOf(a).forEach((l, i) => { if (inR(l.on, f, t)) rows.push({ a, l, i }); });
+  return rows.sort((x, y) => x.l.on < y.l.on ? -1 : x.l.on > y.l.on ? 1 : x.a.name.localeCompare(y.a.name));
+}
 
 function renderSheet(v, kind) {
   const cfg = SHEET[kind];
@@ -529,92 +563,123 @@ function renderSheet(v, kind) {
   }
   updateSheet(v, kind);
 }
+function monthsFor(kind) {
+  const set = new Set([monthStart(today())]);
+  for (const a of S.accounts) {
+    if (kind === 'drf') { if (a.drf !== 'none' && a.drfSubmittedOn) set.add(monthStart(a.drfSubmittedOn)); }
+    else listingsOf(a).forEach(l => l.on && set.add(monthStart(l.on)));
+  }
+  return [...set].sort().reverse();
+}
 function updateSheet(v, kind) {
   const cfg = SHEET[kind], body = $('.sheet-body', v), q = ui.q[kind].trim();
-  // list mode: search, or a drill-down from the dashboard / reports
   const list = q.length >= 2 ? { title: `Accounts matching “${q}”`, F: { q } } : ui.list[kind];
   if (list) {
     const F = { ...list.F }; if (kind === 'drf' && !F.stage) F.stage = 'drf-any';
     const rows = filtered(F).sort(sortBy(cfg.field)).reverse();
     body.innerHTML = `<div class="listbar"><div><b>${esc(list.title)}</b> <span class="muted">· ${plural(rows.length, 'account')}</span></div>
       <button class="btn sm" type="button" data-act="list-close" data-k="${kind}">Back to weekly view</button></div>
-      ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows)) : '<div class="card empty">No accounts found.</div>'}`;
+      ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows.map(a => { const ls = listingsOf(a), i = ls.length - 1; return { a, l: ls[i], i }; }))) : '<div class="card empty">No accounts found.</div>'}`;
     return;
   }
-  const months = monthsWithData(cfg.field), m = ui.month[kind] && months.includes(ui.month[kind]) ? ui.month[kind] : months[0];
+  const months = monthsFor(kind), m = ui.month[kind] && months.includes(ui.month[kind]) ? ui.month[kind] : months[0];
   ui.month[kind] = m;
-  const me = monthEnd(m), inMonth = S.accounts.filter(a => inR(a[cfg.field], m, me) && (kind === 'accounts' || a.drf !== 'none'));
-  const idx = months.indexOf(m);
-  // month summary
+  const me = monthEnd(m), idx = months.indexOf(m);
+  const monthRows = kind === 'accounts' ? listingRows(m, me) : S.accounts.filter(a => a.drf !== 'none' && inR(a.drfSubmittedOn, m, me));
   let summary;
   if (kind === 'accounts') {
-    const c = k => inMonth.filter(a => a.review === k).length, sent = inMonth.filter(a => a.drf !== 'none').length;
-    summary = [['Accounts added', inMonth.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Sent for DRF', sent, 'var(--accent)']];
+    const c = k => monthRows.filter(r => r.l.review === k).length, sent = new Set(monthRows.filter(r => r.a.drf !== 'none').map(r => r.a.id)).size;
+    summary = [['Accounts listed', monthRows.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Now sent for DRF', sent, 'var(--accent)']];
   } else {
-    const c = k => inMonth.filter(a => a.drf === k).length, t = tgt('month');
-    summary = [['Sent for DRF', inMonth.length + (t ? `<small> / ${t}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL', `${inMonth.filter(a => a.mql).length} / ${inMonth.filter(a => a.sql).length}`, 'var(--s1)']];
+    const c = k => monthRows.filter(a => a.drf === k).length, t = tgt('month');
+    summary = [['Sent for DRF', monthRows.length + (t ? `<small> / ${t}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL / Won', `${monthRows.filter(a => a.mql).length} / ${monthRows.filter(a => a.sql).length} / ${monthRows.filter(a => a.won).length}`, 'var(--s1)']];
   }
-  // weeks
+  // only weeks that actually have data
   const weeks = []; for (let k = m; k <= me; k = addDays(weekEnd(k), 1)) weeks.push(k);
-  const wk = weeks.filter(k => k <= today()).map(k => {
-    const rows = inMonth.filter(a => inR(a[cfg.field], k, weekEnd(k))).sort(sortBy(cfg.field));
+  const wk = weeks.map(k => {
+    const e = weekEnd(k);
+    const rows = kind === 'accounts' ? monthRows.filter(r => inR(r.l.on, k, e)) : monthRows.filter(a => inR(a.drfSubmittedOn, k, e)).sort(sortBy('drfSubmittedOn'));
+    if (!rows.length) return '';
     let meta;
     if (kind === 'accounts') {
-      const c = r => rows.filter(a => a.review === r).length;
-      meta = rows.length ? `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}` : '';
+      const c = r => rows.filter(x => x.l.review === r).length;
+      meta = `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}`;
     } else {
       const c = r => rows.filter(a => a.drf === r).length, t = tgt('week');
-      meta = rows.length ? `${rows.length} sent${t ? ` (target ${t}${rows.length >= t ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending` : (t ? `0 sent (target ${t})` : '');
+      meta = `${rows.length} sent${t ? ` (target ${t}${rows.length >= t ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending`;
     }
     return `<section class="week card"><header class="wk-h"><h2>Week ${weekNo(k)} <span class="muted">· ${weekRange(k)}</span></h2><div class="wk-m small">${meta}</div></header>
-      ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows)) : `<p class="muted small" style="margin:0">${kind === 'drf' ? 'No DRFs sent this week.' : 'No accounts added this week.'}</p>`}</section>`;
-  });
+      ${kind === 'drf' ? drfTable(rows) : accTable(rows)}</section>`;
+  }).join('');
   body.innerHTML = `<div class="monthbar">
       <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx + 1] || ''}" ${months[idx + 1] ? '' : 'disabled'} aria-label="Previous month">‹</button>
       <select data-chg="mon" data-k="${kind}" aria-label="Month">${months.map(x => `<option value="${x}"${x === m ? ' selected' : ''}>${monthLabel(x)}</option>`).join('')}</select>
       <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next month">›</button>
     </div>
     <div class="msum">${summary.map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
-    ${wk.join('') || '<div class="card empty">Nothing this month yet.</div>'}`;
+    ${wk || '<div class="card empty">Nothing this month yet.</div>'}`;
 }
 
 /* ---------- drawer: edit one account ---------- */
+function journey(a) {
+  const ls = listingsOf(a), dec = a.drf === 'approved' || a.drf === 'rejected';
+  const steps = [
+    ['Account found', a.generatedOn, a.source ? `Source: ${a.source}` : '', 'done'],
+    ['Sent to sales team', a.sharedOn, '', a.sharedOn ? 'done' : ''],
+    ...(ls.length ? ls.map((l, i) => [ls.length > 1 ? `Sales review ${i + 1}` : 'Sales review', l.on, REVIEW[l.review] + (l.source && l.source !== a.source ? ` · via ${l.source}` : ''), l.review === 'positive' ? 'done' : l.review === 'negative' ? 'bad' : 'wait'])
+      : [['Sales review', a.reviewedOn, REVIEW[a.review] || '', a.review === 'positive' ? 'done' : a.review === 'negative' ? 'bad' : 'wait']]),
+    ['Shared for DRF', a.drfSubmittedOn, a.owner ? `Owner: ${a.owner}` : '', a.drf !== 'none' ? 'done' : ''],
+    [a.drf === 'rejected' ? 'DRF rejected' : 'DRF approved', a.drfDecidedOn, dec ? (a.drfDecidedOn ? '' : 'Decided, date not recorded') : a.drf === 'pending' ? 'Waiting for decision' : '', a.drf === 'approved' ? 'done' : a.drf === 'rejected' ? 'bad' : a.drf === 'pending' ? 'wait' : ''],
+    ['Moved to MQL', a.mqlOn, a.mql && !a.mqlOn ? 'Date not recorded' : '', a.mql ? 'done' : ''],
+    ['Moved to SQL', a.sqlOn, a.sql && !a.sqlOn ? 'Date not recorded' : '', a.sql ? 'done' : ''],
+    ['Won', a.wonOn, a.won && !a.wonOn ? 'Date not recorded' : '', a.won ? 'done' : '']
+  ];
+  let k0 = ''; const keyed = steps.map((x, i) => { if (x[1]) k0 = x[1]; return [k0, i, x]; });
+  keyed.sort((p, q) => p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] - q[1]);
+  let prev = '';
+  return `<ol class="jr">${keyed.map(x => x[2]).map(([t, d, sub, st]) => { const gap = d && prev ? Math.round((D(d) - D(prev)) / 864e5) : null; if (d) prev = d;
+    return `<li class="${st}"><i></i><div><b>${esc(t)}</b><span class="num">${d ? fmt(d) : st ? '' : 'Not yet'}${gap !== null && gap >= 0 ? ` <em>+${gap} day${gap === 1 ? '' : 's'}</em>` : ''}</span>${sub ? `<small>${esc(sub)}</small>` : ''}</div></li>`; }).join('')}</ol>`;
+}
 function openDrawer(id) {
   const a = S.accounts.find(x => x.id === id); if (!a) return;
-  const owners = ownersList(), sources = sourcesList();
+  const owners = ownersList(), sources = sourcesList(), ls = listingsOf(a);
   const l = $('#layer');
   l.innerHTML = `<div class="scrim" data-act="close"></div><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dwT">
-    <header><div><h2 id="dwT">${esc(a.name)}</h2><div style="margin-top:6px">${stagePill(a)}</div></div><button class="x" data-act="close" aria-label="Close">×</button></header>
+    <header><div><h2 id="dwT">${esc(a.name)}</h2><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${stagePill(a)}${a.won ? '' : a.drf === 'approved' ? '<span class="pill">Next: MQL</span>' : ''}</div></div><button class="x" data-act="close" aria-label="Close">×</button></header>
     <form class="body" id="dwF">
+      <div class="sec"><h3>Journey</h3>${journey(a)}</div>
       <div class="sec"><h3>Account</h3>
         <label class="f"><span>Account name</span><input type="text" name="name" value="${esc(a.name)}" required></label>
+        <label class="f"><span>Intent / description</span><textarea name="description" rows="3" placeholder="Why this account? e.g. hiring CFD engineers, new EV battery line, funding round">${esc(a.description)}</textarea></label>
         <div class="row"><label class="f"><span>Source</span><select name="source">${opts(sources.includes(a.source) ? sources : [...sources, a.source], a.source)}</select></label>
-        <label class="f"><span>Generated on</span><input type="date" name="generatedOn" value="${esc(a.generatedOn)}" required></label></div>
-        <label class="f"><span>Shared with sales on</span><input type="date" name="sharedOn" value="${esc(a.sharedOn)}"></label></div>
-      <div class="sec"><h3>Sales review</h3>
-        <div class="row"><label class="f"><span>Review</span><select name="review">${opts(Object.entries(REVIEW), a.review)}</select></label>
-        <label class="f"><span>Reviewed on</span><input type="date" name="reviewedOn" value="${esc(a.reviewedOn)}"></label></div></div>
+        <label class="f"><span>Account found on</span><input type="date" name="generatedOn" value="${esc(a.generatedOn)}" required></label></div>
+        <label class="f"><span>Sent to sales team on</span><input type="date" name="sharedOn" value="${esc(a.sharedOn)}"></label></div>
+      <div class="sec"><h3>Sales reviews</h3>
+        ${ls.map((x, i) => `<div class="row lrow"><label class="f"><span>Listed on</span><input type="date" name="l_on_${i}" value="${esc(x.on)}"></label><label class="f"><span>Review</span><select name="l_rv_${i}">${opts(Object.entries(REVIEW), x.review)}</select></label></div>`).join('') || '<p class="small muted" style="margin:0">Not listed in the weekly sheet (went straight to DRF).</p>'}
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="relist"> Send to sales again today (adds a new review)</label></div>
       <div class="sec"><h3>DRF</h3>
         <div class="row"><label class="f"><span>DRF status</span><select name="drf">${opts(Object.entries(DRF), a.drf)}</select></label>
         <label class="f"><span>Account owner (sales)</span><select name="owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, '—')}</select></label></div>
-        <div class="row"><label class="f"><span>DRF sent on</span><input type="date" name="drfSubmittedOn" value="${esc(a.drfSubmittedOn)}"></label>
-        <label class="f"><span>Decision on</span><input type="date" name="drfDecidedOn" value="${esc(a.drfDecidedOn)}"></label></div>
-        <div class="row" style="align-items:center"><label style="display:flex;gap:8px;align-items:center;flex:0 0 auto"><input type="checkbox" name="mql" ${a.mql ? 'checked' : ''}> MQL</label>
-        <label style="display:flex;gap:8px;align-items:center;flex:0 0 auto"><input type="checkbox" name="sql" ${a.sql ? 'checked' : ''}> SQL</label></div></div>
+        <div class="row"><label class="f"><span>Shared for DRF on</span><input type="date" name="drfSubmittedOn" value="${esc(a.drfSubmittedOn)}"></label>
+        <label class="f"><span>Approved / rejected on</span><input type="date" name="drfDecidedOn" value="${esc(a.drfDecidedOn)}"></label></div></div>
+      <div class="sec"><h3>After DRF</h3>
+        ${[['mql', 'MQL'], ['sql', 'SQL'], ['won', 'Won']].map(([f, lb]) => `<div class="row" style="align-items:end"><label style="display:flex;gap:8px;align-items:center;flex:0 0 90px;min-height:40px"><input type="checkbox" name="${f}" ${a[f] ? 'checked' : ''}> ${lb}</label><label class="f"><span>${lb} on</span><input type="date" name="${f}On" value="${esc(a[f + 'On'])}"></label></div>`).join('')}</div>
       <div class="sec"><h3>Notes</h3><textarea name="notes" aria-label="Notes">${esc(a.notes)}</textarea></div>
-      <div class="sec"><h3>History</h3><ul class="hist">${(a.history || []).slice().reverse().slice(0, 15).map(h => `<li><span>${fmtShort(h.at.slice(0, 10))}</span><span>${esc(h.text)} <span class="muted">· ${esc(h.by)}</span></span></li>`).join('') || '<li><span></span><span>No changes yet</span></li>'}</ul></div>
+      <div class="sec"><h3>Change log</h3><ul class="hist">${(a.history || []).slice().reverse().slice(0, 15).map(h => `<li><span>${fmtShort(h.at.slice(0, 10))}</span><span>${esc(h.text)} <span class="muted">· ${esc(h.by)}</span></span></li>`).join('') || '<li><span></span><span>No changes yet</span></li>'}</ul></div>
     </form>
     <footer><button class="btn danger" type="button" id="dwDel" style="margin-right:auto">Delete</button><button class="btn" type="button" data-act="close">Cancel</button><button class="btn primary" type="submit" form="dwF">Save</button></footer></aside>`;
-  $('input[name=name]', l).focus();
   $('#dwF').onsubmit = async e => {
     e.preventDefault();
     const fd = new FormData(e.target), g = k => (fd.get(k) || '').toString().trim();
-    const p = { name: g('name'), nameKey: keyOf(g('name')), source: g('source'), generatedOn: g('generatedOn'), sharedOn: g('sharedOn'), review: g('review'), reviewedOn: g('reviewedOn'), drf: g('drf'), owner: g('owner'), drfSubmittedOn: g('drfSubmittedOn'), drfDecidedOn: g('drfDecidedOn'), mql: !!fd.get('mql'), sql: !!fd.get('sql'), notes: g('notes') };
-    if (p.sql) p.mql = true;
-    if (p.drf !== 'none') { p.review = 'positive'; p.drfSubmittedOn ||= today(); p.reviewedOn ||= p.drfSubmittedOn; }
+    const listings = ls.map((x, i) => ({ ...x, on: g('l_on_' + i) || x.on, review: g('l_rv_' + i) || x.review }));
+    if (fd.get('relist')) listings.push({ on: today(), source: g('source'), review: 'awaiting' });
+    const p = { name: g('name'), nameKey: keyOf(g('name')), description: g('description'), source: g('source'), generatedOn: g('generatedOn'), sharedOn: g('sharedOn'), listings, drf: g('drf'), owner: g('owner'), drfSubmittedOn: g('drfSubmittedOn'), drfDecidedOn: g('drfDecidedOn'), notes: g('notes') };
+    for (const f of ['mql', 'sql', 'won']) { p[f] = !!fd.get(f); p[f + 'On'] = p[f] ? g(f + 'On') : ''; }
+    if (p.won && !p.sql) { p.sql = true; } if (p.sql && !p.mql) p.mql = true;
+    if (p.drf !== 'none') { p.drfSubmittedOn ||= today(); if (p.drf === 'pending') p.drfDecidedOn = ''; }
     if (p.drf === 'none') { p.drfSubmittedOn = ''; p.drfDecidedOn = ''; }
-    if (p.review !== 'awaiting' && !p.reviewedOn) p.reviewedOn = today();
-    if (p.review !== 'awaiting') p.sharedOn ||= p.generatedOn;
+    Object.assign(p, reviewSummary(listings, p));
+    if (listings.length) p.sharedOn ||= p.generatedOn;
     closeLayer(); await mutate([id], () => p, 'Edited details');
   };
   $('#dwDel').onclick = async e => {
@@ -631,9 +696,10 @@ function openAdd(drfMode = false) {
     <header><div><h2 id="adT">${drfMode ? 'Add DRF accounts' : 'Add accounts'}</h2><p class="small muted" style="margin:4px 0 0">One account per line. Paste a whole list from Excel or LinkedIn.</p></div><button class="x" data-act="close" aria-label="Close">×</button></header>
     <form class="body" id="adF">
       <label class="f"><span>Account names</span><textarea id="adN" rows="7" placeholder="Tata Electronics&#10;Weir Minerals India&#10;ACME Solar" required></textarea></label>
+      <label class="f"><span>Intent / description (optional, applies to every name above)</span><textarea id="adI" rows="2" placeholder="e.g. Hiring CFD engineers, new EV battery line, funding round"></textarea></label>
       <div class="row"><label class="f"><span>Source</span><select id="adS">${opts(sources, 'Rahul')}</select></label>
-      <label class="f"><span>Generated on</span><input type="date" id="adD" value="${today()}" required></label></div>
-      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="adSh" checked> Shared with sales</label>
+      <label class="f"><span>Account found on</span><input type="date" id="adD" value="${today()}" required></label></div>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="adSh" checked> Sent to the sales team</label>
       <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="adDrf" ${drfMode ? 'checked' : ''}> Already sent for DRF (review = positive)</label>
       <div class="row ${drfMode ? '' : 'hidden'}" id="adDrfRow"><label class="f"><span>DRF sent on</span><input type="date" id="adDD" value="${today()}"></label>
         <label class="f"><span>Account owner</span><select id="adO">${opts(owners, '', 'Choose later')}</select></label></div>
@@ -645,7 +711,7 @@ function openAdd(drfMode = false) {
     const ns = names(), byKey = new Map(S.accounts.map(a => [a.nameKey || keyOf(a.name), a]));
     const d = ns.map(n => [n, byKey.get(keyOf(n))]).filter(x => x[1]);
     $('#adDup').innerHTML = d.length ? `<div class="dup"><b>${plural(d.length, 'name')} already in the tracker</b> and will be skipped: ${d.slice(0, 8).map(([n, a]) => `${esc(n)} (${STAGE_PILL[stageOf(a)][1].toLowerCase()})`).join(', ')}${d.length > 8 ? '…' : ''}
-      <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="adKeep"> Add them again anyway</label></div>` : '';
+      <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="adKeep"> Send them to sales again (adds a new review to their existing history)</label></div>` : '';
     const add = ns.length - (d.length && !$('#adKeep')?.checked ? d.length : 0);
     $('#adGo').textContent = add ? `Add ${plural(add, 'account')}` : 'Add'; $('#adGo').disabled = !add;
   };
@@ -655,14 +721,22 @@ function openAdd(drfMode = false) {
     e.preventDefault();
     const keep = $('#adKeep')?.checked, keys = new Set(S.accounts.map(a => a.nameKey || keyOf(a.name)));
     const at = nowISO(), date = $('#adD').value || today(), shared = $('#adSh').checked, sent = $('#adDrf').checked, dd = $('#adDD').value || today();
-    const docs = names().filter(n => keep || !keys.has(keyOf(n))).map(n => ({
-      id: newId(), name: n, nameKey: keyOf(n), source: $('#adS').value, generatedOn: sent && dd < date ? dd : date, sharedOn: shared || sent ? date : '',
-      review: sent ? 'positive' : 'awaiting', reviewedOn: sent ? dd : '', owner: sent ? $('#adO').value : '', drf: sent ? 'pending' : 'none', drfSubmittedOn: sent ? dd : '', drfDecidedOn: '', mql: false, sql: false, notes: '',
-      createdAt: at, updatedAt: at, updatedBy: who(), history: [{ at, by: who(), text: sent ? 'Added and sent for DRF' : 'Added' + (shared ? ' and shared with sales' : '') }]
+    const desc = $('#adI').value.trim(), src = $('#adS').value, byKey = new Map(S.accounts.map(a => [a.nameKey || keyOf(a.name), a]));
+    const relist = keep ? names().map(n => byKey.get(keyOf(n))).filter(Boolean) : [];
+    const docs = names().filter(n => !keys.has(keyOf(n))).map(n => ({
+      id: newId(), name: n, nameKey: keyOf(n), description: desc, source: src, generatedOn: sent && dd < date ? dd : date, sharedOn: shared || sent ? date : '',
+      listings: shared || sent ? [{ on: date, source: src, review: sent ? 'positive' : 'awaiting' }] : [],
+      review: sent ? 'positive' : 'awaiting', reviewedOn: sent ? date : '', owner: sent ? $('#adO').value : '', drf: sent ? 'pending' : 'none', drfSubmittedOn: sent ? dd : '', drfDecidedOn: '',
+      mql: false, mqlOn: '', sql: false, sqlOn: '', won: false, wonOn: '', notes: '',
+      createdAt: at, updatedAt: at, updatedBy: who(), history: [{ at, by: who(), text: sent ? 'Added and sent for DRF' : 'Added' + (shared ? ' and sent to sales' : '') }]
     }));
-    if (!docs.length) return;
+    if (!docs.length && !relist.length) return;
     closeLayer();
-    try { await store.add(docs); refresh(); toast(`Added ${plural(docs.length, 'account')}`); } catch (err) { toast('Could not add: ' + err.message); }
+    try {
+      if (docs.length) await store.add(docs);
+      if (relist.length) await mutate(relist.map(a => a.id), a => { const ls = [...listingsOf(a), { on: date, source: src, review: 'awaiting' }]; return { listings: ls, ...(desc && !a.description ? { description: desc } : {}) }; }, 'Sent to sales again', false);
+      refresh(); toast(`Added ${plural(docs.length, 'account')}${relist.length ? `, re-listed ${relist.length}` : ''}`);
+    } catch (err) { toast('Could not add: ' + err.message); }
   };
 }
 
@@ -681,13 +755,28 @@ function groupRows(keyFn, f, t, labelFn) {
   for (const a of S.accounts) {
     const k = keyFn(a) || '—'; if (!m.has(k)) m.set(k, { k, gen: 0, rev: 0, pos: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 });
     const r = m.get(k);
-    if (inR(a.generatedOn, f, t)) r.gen++;
-    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; if (a.review === 'positive') r.pos++; }
+    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; if (l.review === 'positive') r.pos++; } }
     if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; r[{ approved: 'ap', rejected: 'rj', pending: 'pe' }[a.drf]]++; if (a.mql) r.mql++; if (a.sql) r.sql++; }
   }
   return [...m.values()].filter(r => r.gen || r.rev || r.drf).sort((a, b) => b.drf - a.drf || b.gen - a.gen);
 }
 let lastCsv = '';
+function stageCard() {
+  const order = [['with-sales', 'With sales'], ['dropped', 'Not a fit'], ['shortlisted', 'Shortlisted'], ['drf-pending', 'DRF pending'], ['drf-rejected', 'DRF rejected'], ['drf-approved', 'DRF approved'], ['mql', 'MQL'], ['sql', 'SQL'], ['won', 'Won']];
+  const cnt = Object.fromEntries(order.map(([k]) => [k, 0])); for (const a of S.accounts) { const st = stageOf(a); if (st in cnt) cnt[st]++; }
+  const med = arr => { if (!arr.length) return null; const x = arr.slice().sort((p, q) => p - q), m = x.length >> 1; return x.length % 2 ? x[m] : Math.round((x[m - 1] + x[m]) / 2); };
+  const gap = (f1, f2, cond = () => true) => { const v = S.accounts.filter(a => cond(a) && a[f1] && a[f2]).map(a => Math.round((D(a[f2]) - D(a[f1])) / 864e5)).filter(d => d >= 0); return [med(v), v.length]; };
+  const firstListing = a => (listingsOf(a)[0] || {}).on;
+  const reviewToDrf = (() => { const v = S.accounts.filter(a => a.drf !== 'none' && a.drfSubmittedOn && firstListing(a)).map(a => Math.round((D(a.drfSubmittedOn) - D(firstListing(a))) / 864e5)).filter(d => d >= 0); return [med(v), v.length]; })();
+  const timings = [['Sent to sales → shared for DRF', reviewToDrf], ['Shared for DRF → approved / rejected', gap('drfSubmittedOn', 'drfDecidedOn')], ['DRF approved → MQL', gap('drfDecidedOn', 'mqlOn')], ['MQL → SQL', gap('mqlOn', 'sqlOn')], ['SQL → Won', gap('sqlOn', 'wonOn')]];
+  return `<div class="grid g2" style="margin-top:16px">
+    <div class="card"><h2>Where every account is now</h2><p class="small muted" style="margin:-6px 0 12px">Current stage of all ${S.accounts.length} accounts. Click a number to see them.</p>
+      <div class="stages">${order.map(([k, l]) => `<button type="button" class="stg" data-act="goto" data-f='${esc(JSON.stringify({ stage: 'now:' + k }))}' data-t="${esc('Current stage: ' + l)}"><span>${l}</span><b>${cnt[k]}</b></button>`).join('')}</div></div>
+    <div class="card"><h2>How long each stage takes</h2><p class="small muted" style="margin:-6px 0 12px">Typical (median) days, from accounts that have both dates recorded.</p>
+      <div class="tbl-wrap"><table class="rpt"><thead><tr><th>Stage</th><th class="r">Typical days</th><th class="r">Based on</th></tr></thead><tbody>
+      ${timings.map(([l, [m, n]]) => `<tr><td style="white-space:normal">${l}</td><td class="r">${m === null ? '—' : m}</td><td class="r muted">${n ? plural(n, 'account') : 'no dates yet'}</td></tr>`).join('')}</tbody></table></div>
+      <p class="small muted" style="margin:10px 0 0">Approval, MQL, SQL and Won dates start filling in as your team marks them in the tracker.</p></div></div>`;
+}
 function periodRows(bs, g, target, cell, meter) {
   const row = (b, cls, label) => `<tr class="${cls}"><td>${label}</td>${cell(b.gen, { field: 'generatedOn', from: b.from, to: b.to }, `Added ${b.lbl}`)}${cell(b.rev, { field: 'reviewedOn', from: b.from, to: b.to }, `Reviewed ${b.lbl}`)}<td class="r">${b.pos}</td><td class="r">${b.neg}</td><td class="r">${pctTxt(b.pos, b.rev)}</td>
     <td class="r ${b.drf ? 'clk' : ''}" ${b.drf ? `data-act="goto" data-f='${esc(JSON.stringify({ field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-any' }))}' data-t="DRF sent ${esc(b.lbl)}"` : ''}>${b.drf}${meter(b.drf, b.tg)}</td>${cell(b.ap, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-approved' }, `DRF approved, sent ${b.lbl}`)}${cell(b.rj, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-rejected' }, `DRF rejected, sent ${b.lbl}`)}${cell(b.pe, { field: 'drfSubmittedOn', from: b.from, to: b.to, stage: 'drf-pending' }, `DRF pending, sent ${b.lbl}`)}
@@ -696,7 +785,8 @@ function periodRows(bs, g, target, cell, meter) {
   if (g === 'month') return bs.slice().reverse().map(b => row({ ...b, tg: target, lbl: monthLabel(b.key) }, '', esc(monthLabel(b.key)) + soFar(b))).join('');
   const byM = new Map(); bs.forEach(b => { const m = monthStart(b.key); if (!byM.has(m)) byM.set(m, []); byM.get(m).push(b); });
   const keys = ['gen', 'rev', 'pos', 'neg', 'hold', 'drf', 'ap', 'rj', 'pe', 'mql', 'sql'];
-  return [...byM.entries()].reverse().map(([m, ws]) => {
+  const any = b => b.gen || b.rev || b.drf;
+  return [...byM.entries()].reverse().map(([m, ws]) => { ws = ws.filter(any); if (!ws.length) return '';
     const tot = { key: m, from: ws[0].from, to: ws[ws.length - 1].to, tg: tgt('month'), lbl: monthLabel(m) }; keys.forEach(k => tot[k] = ws.reduce((s, w) => s + w[k], 0));
     return row(tot, 'mrow', `<b>${esc(monthLabel(m))}</b>`) + ws.map(b => row({ ...b, tg: target, lbl: `${monthLabel(m)} week ${weekNo(b.key)}` }, 'wrow', `Week ${weekNo(b.key)} <span class="muted small">${weekRange(b.key)}</span>${soFar(b)}`)).join('');
   }).join('');
@@ -721,6 +811,7 @@ function renderTrends(v) {
       <tbody>${periodRows(bs, g, target, cell, meter)}</tbody>
       <tfoot><tr><td>Total</td><td class="r">${tot.gen}</td><td class="r">${tot.rev}</td><td class="r">${tot.pos}</td><td class="r">${tot.neg}</td><td class="r">${pctTxt(tot.pos, tot.rev)}</td><td class="r">${tot.drf}</td><td class="r">${tot.ap}</td><td class="r">${tot.rj}</td><td class="r">${tot.pe}</td><td class="r">${pctTxt(tot.ap, tot.ap + tot.rj)}</td><td class="r">${tot.mql}</td><td class="r">${tot.sql}</td></tr></tfoot></table></div>
       ${target ? `<p class="small muted" style="margin:10px 0 0">Bars in the DRF sent column fill toward the ${g}ly target of ${target}; green means the target was met.</p>` : ''}</div>
+    ${stageCard()}
     <div class="grid" style="margin-top:16px">
       <div class="card"><h2>By source</h2><div class="tbl-wrap"><table class="rpt"><thead><tr><th>Source</th><th class="r">Generated</th><th class="r">Positive</th><th class="r">Positive rate</th><th class="r">DRF sent</th><th class="r">Approved</th><th class="r">Approval rate</th></tr></thead>
         <tbody>${srcRows.map(r => `<tr><td>${esc(r.k)}</td>${cell(r.gen, { field: 'generatedOn', from: f, to: t, source: r.k })}<td class="r">${r.pos}</td><td class="r">${pctTxt(r.pos, r.rev)}</td>${cell(r.drf, { field: 'drfSubmittedOn', from: f, to: t, source: r.k, stage: 'drf-any' })}<td class="r">${r.ap}</td><td class="r">${pctTxt(r.ap, r.ap + r.rj)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No activity in this range</td></tr>'}</tbody></table></div></div>
@@ -756,8 +847,7 @@ const decidedOn = a => a.drfDecidedOn || (a.drf === 'approved' || a.drf === 'rej
 function weekStats(f, t) {
   const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, sentPending: 0 };
   for (const a of S.accounts) {
-    if (inR(a.generatedOn, f, t)) r.gen++;
-    if (a.review !== 'awaiting' && inR(a.reviewedOn, f, t)) { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[a.review]]++; }
+    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[l.review]]++; } }
     if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; if (a.drf === 'pending') r.sentPending++; }
     if (inR(decidedOn(a), f, t)) { if (a.drf === 'approved') r.ap++; if (a.drf === 'rejected') r.rj++; }
   }
@@ -797,26 +887,24 @@ function renderWeekly(v) {
       if (!own.has(o)) own.set(o, { k: o, sent: 0, ap: 0, rj: 0, pe: 0, open: 0 });
       const r = own.get(o); if (sentW) { r.sent++; if (a.drf === 'pending') r.pe++; } if (decW && a.drf === 'approved') r.ap++; if (decW && a.drf === 'rejected') r.rj++;
     }
-    const s = a.source || 'Not recorded', addW = inR(a.generatedOn, k, to), revW = a.review !== 'awaiting' && inR(a.reviewedOn, k, to);
-    if (addW || revW || sentW) {
-      if (!src.has(s)) src.set(s, { k: s, gen: 0, rev: 0, pos: 0, drf: 0 });
-      const r = src.get(s); if (addW) r.gen++; if (revW) { r.rev++; if (a.review === 'positive') r.pos++; } if (sentW) r.drf++;
-    }
+    const sr = s0 => { if (!src.has(s0)) src.set(s0, { k: s0, gen: 0, rev: 0, pos: 0, drf: 0 }); return src.get(s0); };
+    for (const l of listingsOf(a)) if (inR(l.on, k, to)) { const r = sr(l.source || 'Not recorded'); r.gen++; if (l.review !== 'awaiting') { r.rev++; if (l.review === 'positive') r.pos++; } }
+    if (sentW) sr(a.source || 'Not recorded').drf++;
   }
   for (const a of S.accounts) if (a.drf === 'pending' && own.has(a.owner || 'No owner')) own.get(a.owner || 'No owner').open++;
   const ownRows = [...own.values()].sort((a, b) => b.sent - a.sent || b.ap - a.ap), srcRows = [...src.values()].sort((a, b) => b.gen - a.gen);
   const pill = a => `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}${DRF[a.drf]}</span>`;
   const nameBtn = a => `<button type="button" class="lnk" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button>`;
-  const weeks = []; { let x = cur; for (let i = 0; i < 26; i++) { weeks.push(x); x = weekStart(addDays(x, -1)); } }
-  if (!weeks.includes(k)) weeks.push(k);
+  const weeks = []; { let x = cur; for (let i = 0; i < 40; i++) { const st = weekStats(x, weekEnd(x)); if (x === cur || st.gen || st.drf || st.ap || st.rj) weeks.push(x); x = weekStart(addDays(x, -1)); } }
+  if (!weeks.includes(k)) { weeks.push(k); weeks.sort().reverse(); }
   const drfHit = tw ? (w.drf >= tw ? `<span class="pill ok">${ICON.ok}Target met</span>` : `<span class="pill warn">${ICON.warn}${tw - w.drf} short of target</span>`) : '';
 
   v.innerHTML = `<div class="view-h"><div><h1>Reports</h1><p>${esc(title)}${partial ? ' (so far)' : ''}: ${w.gen} added, ${w.rev} reviewed, ${w.drf} sent for DRF${tw ? ` of ${tw}` : ''}, ${w.ap} approved and ${w.rj} rejected.</p></div>
     <div class="row no-print"><button class="btn" type="button" data-act="wk-copy">Copy summary</button><button class="btn" type="button" data-act="print">Print</button></div></div>
     <div class="monthbar no-print">
-      <button class="btn sm" type="button" data-act="wk" data-v="${pk}" aria-label="Previous week">‹</button>
+      <button class="btn sm" type="button" data-act="wk" data-v="${weeks[weeks.indexOf(k) + 1] || ''}" ${weeks[weeks.indexOf(k) + 1] ? '' : 'disabled'} aria-label="Previous week">‹</button>
       <select data-chg="wk" aria-label="Week">${weeks.map(x => `<option value="${x}"${x === k ? ' selected' : ''}>Week ${weekNo(x)} · ${weekRange(x)} ${x.slice(0, 4)}</option>`).join('')}</select>
-      <button class="btn sm" type="button" data-act="wk" data-v="${addDays(e, 1)}" ${k >= cur ? 'disabled' : ''} aria-label="Next week">›</button>
+      <button class="btn sm" type="button" data-act="wk" data-v="${weeks[weeks.indexOf(k) - 1] || ''}" ${k >= cur ? 'disabled' : ''} aria-label="Next week">›</button>
       ${k !== cur ? '<button class="btn sm" type="button" data-act="wk" data-v="">Back to this week</button>' : ''}
     </div>
     <div class="grid g-dash">
@@ -916,13 +1004,14 @@ document.addEventListener('click', async e => {
     case 'flag': act.flag(id, el.dataset.f); break;
     case 'period': ui.dash = el.dataset.v; saveUi(); render(); break;
     case 'goto': {
-      const F = JSON.parse(el.dataset.f), kind = F.field === 'drfSubmittedOn' || /^drf|approved|stale/.test(F.stage || '') ? 'drf' : 'accounts';
+      const F = JSON.parse(el.dataset.f), kind = F.field === 'drfSubmittedOn' || /^(now:)?(drf|approved|stale|mql|sql|won)/.test(F.stage || '') ? 'drf' : 'accounts';
       ui.list[kind] = { title: el.dataset.t || 'Selected accounts', F }; ui.q[kind] = '';
       const sq = $(`#v-${kind} .sq`); if (sq) sq.value = '';
       if (location.hash === '#' + kind) render(); else location.hash = '#' + kind; break;
     }
     case 'list-close': { const k = el.dataset.k; ui.list[k] = null; ui.q[k] = ''; const sq = $(`#v-${k} .sq`); if (sq) sq.value = ''; render(); break; }
     case 'mon': ui.month[el.dataset.k] = el.dataset.v; render(); break;
+    case 'lrev': act.listReview(id, el.dataset.i, el.dataset.v); break;
     case 'rev': { const a = S.accounts.find(x => x.id === id); if (a) act.review([id], a.review === el.dataset.v ? 'awaiting' : el.dataset.v); break; }
     case 'add-accounts': openAdd(false); break;
     case 'add-drf': openAdd(true); break;

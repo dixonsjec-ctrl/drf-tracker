@@ -239,6 +239,17 @@ details summary{cursor:pointer;font-weight:500}
 .score td:first-child{white-space:normal}
 .or{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px}.or::before,.or::after{content:'';flex:1;border-top:1px solid var(--line)}
 #lgG{gap:10px}
+.jr{list-style:none;margin:0;padding:0;display:grid;gap:0}
+.jr li{display:grid;grid-template-columns:22px minmax(0,1fr);gap:10px;position:relative;padding-bottom:12px}
+.jr li:not(:last-child)::before{content:'';position:absolute;left:7px;top:16px;bottom:-2px;width:2px;background:var(--line)}
+.jr li i{width:16px;height:16px;border-radius:50%;border:2px solid var(--line2);background:var(--bg);margin-top:2px;z-index:1}
+.jr li.done i{background:var(--ok);border-color:var(--ok)}.jr li.bad i{background:var(--bad);border-color:var(--bad)}.jr li.wait i{background:var(--warn);border-color:var(--warn)}
+.jr li div{display:grid;gap:1px}.jr b{font-size:14px}.jr span{font-size:13px;color:var(--muted)}.jr em{font-style:normal;color:var(--faint);font-size:12px}
+.jr small{font-size:12.5px;color:var(--muted)}.jr li:not(.done):not(.bad):not(.wait) b{color:var(--faint);font-weight:500}
+.stages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.stg{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:grid;gap:2px}
+.stg:hover{border-color:var(--accent)}.stg span{font-size:13px;color:var(--muted)}.stg b{font-family:Literata,serif;font-size:24px;font-variant-numeric:tabular-nums}
+.lrow{align-items:end}
 @media print{.top,.no-print,.filters,.bulk{display:none!important}main{padding:0}.card{break-inside:avoid;border-color:#ccc}}
 @media(prefers-reduced-motion:no-preference){.drawer{animation:slide .18s ease-out}@keyframes slide{from{transform:translateX(24px);opacity:.6}}}
 </style>
