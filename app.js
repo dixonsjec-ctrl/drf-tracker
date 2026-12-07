@@ -88,7 +88,7 @@ const ui = {
   view: 'dashboard',
   dash: savedUi.dash || 'quarter',
   rpt: Object.assign({ tab: 'weekly', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
-  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
+  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, fsrc: { accounts: '', drf: '' }, fown: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
 };
 const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt, per: ui.per });
 
@@ -567,14 +567,25 @@ function rowsIn(kind, f, t) {
   return kind === 'accounts' ? listingRows(f, t) : S.accounts.filter(a => a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)).sort(sortBy('drfSubmittedOn'));
 }
 const rowDate = (kind, r) => kind === 'accounts' ? r.l.on : r.drfSubmittedOn;
+// sales-review weeks follow the sheet's own Week 1-5 columns (sw = 'YYYY-MM-N'); DR weeks follow dates
+const swOf = l => l.sw || (l.on.slice(0, 7) + '-' + weekNo(l.on));
+const swKey = sw => { const [y, m, n] = sw.split('-'); return `${y}-${m}-W${n}`; };
+function perKey(kind, r, per) {
+  if (kind === 'accounts') { const sw = swOf(r.l); return per === 'week' ? swKey(sw) : per === 'month' ? sw.slice(0, 7) + '-01' : sw.slice(0, 4) + '-01-01'; }
+  const d = rowDate(kind, r); return (per === 'week' ? weekStart : per === 'month' ? monthStart : yearStart)(d);
+}
+const todayKey = (kind, per) => kind === 'accounts' ? perKey(kind, { l: { on: today() } }, per) : (per === 'week' ? weekStart : per === 'month' ? monthStart : yearStart)(today());
+const rowSource = (kind, r) => kind === 'accounts' ? (r.l.source || r.a.source || '') : (r.source || '');
+const rowOwner = (kind, r) => (kind === 'accounts' ? r.a.owner : r.owner) || '';
+const passF = kind => r => (!ui.fsrc[kind] || rowSource(kind, r) === ui.fsrc[kind]) && (!ui.fown[kind] || (ui.fown[kind] === '__none' ? !rowOwner(kind, r) : rowOwner(kind, r) === ui.fown[kind]));
 function periodsFor(kind, per) {
-  const keyFn = per === 'week' ? weekStart : per === 'month' ? monthStart : yearStart;
-  const set = new Set([keyFn(today())]);
-  for (const r of rowsIn(kind, '', '')) set.add(keyFn(rowDate(kind, r)));
+  const set = new Set([todayKey(kind, per)]);
+  for (const r of rowsIn(kind, '', '')) set.add(perKey(kind, r, per));
   return [...set].sort().reverse();
 }
-const periodEnd = (k, per) => per === 'week' ? weekEnd(k) : per === 'month' ? monthEnd(k) : k.slice(0, 4) + '-12-31';
-const periodName = (k, per) => per === 'week' ? `Week ${weekNo(k)} · ${weekRange(k)} ${k.slice(0, 4)}` : per === 'month' ? monthLabel(k) : k.slice(0, 4);
+const isSw = k => /-W\d$/.test(k);
+const periodName = (k, per) => per === 'week' ? (isSw(k) ? `Week ${k.slice(-1)} · ${MON[+k.slice(5, 7) - 1]} ${k.slice(0, 4)}` : `Week ${weekNo(k)} · ${weekRange(k)} ${k.slice(0, 4)}`) : per === 'month' ? monthLabel(k) : k.slice(0, 4);
+const rangeTxt = rows => { const ds = rows.map(r => r.l.on).sort(), a = ds[0], b = ds[ds.length - 1]; if (!a) return ''; const f = d => `${+d.slice(8, 10)} ${MON[+d.slice(5, 7) - 1]}`; return a === b ? f(a) : a.slice(0, 7) === b.slice(0, 7) ? `${+a.slice(8, 10)}–${f(b)}` : `${f(a)} – ${f(b)}`; };
 function sheetSummary(kind, rows) {
   if (kind === 'accounts') {
     const c = k => rows.filter(r => r.l.review === k).length, sent = new Set(rows.filter(r => r.a.drf !== 'none').map(r => r.a.id)).size;
@@ -591,12 +602,13 @@ function sectionMeta(kind, rows, tg) {
   const c = r => rows.filter(a => a.drf === r).length;
   return `${rows.length} shared${tg ? ` (target ${tg}${rows.length >= tg ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending`;
 }
+const filterVals = (kind, fn) => [...new Set(rowsIn(kind, '', '').map(r => fn(kind, r)).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 function updateSheet(v, kind) {
   const cfg = SHEET[kind], body = $('.sheet-body', v), q = ui.q[kind].trim();
   const list = q.length >= 2 ? { title: `Accounts matching “${q}”`, F: { q } } : ui.list[kind];
   if (list) {
     const F = { ...list.F }; if (kind === 'drf' && !F.stage) F.stage = 'drf-any';
-    const rows = filtered(F).sort(sortBy(cfg.field)).reverse();
+    const rows = filtered(F).sort(sortBy(cfg.field)).reverse().filter(a => (!ui.fsrc[kind] || a.source === ui.fsrc[kind]) && (!ui.fown[kind] || (ui.fown[kind] === '__none' ? !a.owner : a.owner === ui.fown[kind])));
     body.innerHTML = `<div class="listbar"><div><b>${esc(list.title)}</b> <span class="muted">· ${plural(rows.length, 'account')}</span></div>
       <button class="btn sm" type="button" data-act="list-close" data-k="${kind}">Back</button></div>
       ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows.map(a => { const ls = listingsOf(a), i = ls.length - 1; return { a, l: ls[i], i }; }))) : '<div class="card empty">No accounts found.</div>'}`;
@@ -604,20 +616,17 @@ function updateSheet(v, kind) {
   }
   const per = ui.per[kind], periods = periodsFor(kind, per);
   const k = ui.anchor[kind] && periods.includes(ui.anchor[kind]) ? ui.anchor[kind] : periods[0]; ui.anchor[kind] = k;
-  const idx = periods.indexOf(k), e = periodEnd(k, per), rows = rowsIn(kind, k, e);
-  // split into sections: a week = one table, a month = its weeks, a year = its months
+  const idx = periods.indexOf(k), rows = rowsIn(kind, '', '').filter(r => perKey(kind, r, per) === k).filter(passF(kind));
+  // split into sections: a week = one table, a month = its weeks, a year = its months (empty ones never appear)
+  const subPer = per === 'month' ? 'week' : 'month', tg = kind === 'drf' ? tgt(per === 'year' ? 'month' : 'week') : 0;
   const secs = [];
-  if (per === 'week') secs.push([null, rows]);
-  else for (let s0 = k; s0 <= e;) {
-    const s1 = per === 'month' ? weekEnd(s0) : monthEnd(s0), rr = rows.filter(r => inR(rowDate(kind, r), s0, s1));
-    if (rr.length) secs.push([s0, rr]);
-    s0 = addDays(s1, 1);
-  }
-  const subPer = per === 'month' ? 'week' : 'month', tg = kind === 'drf' ? tgt(per === 'year' ? 'month' : per === 'month' ? 'week' : 'week') : 0;
+  if (per === 'week') { if (rows.length) secs.push([null, rows]); }
+  else { const g = new Map(); rows.forEach(r => { const sk = perKey(kind, r, subPer); g.has(sk) || g.set(sk, []); g.get(sk).push(r); }); [...g.keys()].sort().forEach(sk => secs.push([sk, g.get(sk)])); }
+  const wkTitle = (s0, rr) => isSw(s0) ? `Week ${s0.slice(-1)} <span class="muted">· ${rangeTxt(rr)}</span>` : `Week ${weekNo(s0)} <span class="muted">· ${weekRange(s0)}</span>`;
   const html = secs.map(([s0, rr]) => {
     const table = kind === 'drf' ? drfTable(rr) : accTable(rr);
-    if (!s0) return `<section class="week card"><header class="wk-h"><h2>${esc(periodName(k, 'week'))}</h2><div class="wk-m small">${sectionMeta(kind, rr, kind === 'drf' ? tgt('week') : 0)}</div></header>${table}</section>`;
-    const title = subPer === 'week' ? `Week ${weekNo(s0)} <span class="muted">· ${weekRange(s0)}</span>` : esc(monthLabel(s0));
+    if (!s0) return `<section class="week card"><header class="wk-h"><h2>${kind === 'accounts' ? `${esc(periodName(k, 'week'))} <span class="muted">· ${rangeTxt(rr)}</span>` : esc(periodName(k, 'week'))}</h2><div class="wk-m small">${sectionMeta(kind, rr, kind === 'drf' ? tgt('week') : 0)}</div></header>${table}</section>`;
+    const title = subPer === 'week' ? wkTitle(s0, rr) : esc(monthLabel(s0));
     return per === 'year'
       ? `<details class="week card" ${s0 === secs[secs.length - 1][0] ? 'open' : ''}><summary class="wk-h"><h2>${title}</h2><div class="wk-m small">${sectionMeta(kind, rr, tg)}</div></summary>${table}</details>`
       : `<section class="week card"><header class="wk-h"><h2>${title}</h2><div class="wk-m small">${sectionMeta(kind, rr, tg)}</div></header>${table}</section>`;
@@ -628,9 +637,13 @@ function updateSheet(v, kind) {
       <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${periods[idx + 1] || ''}" ${periods[idx + 1] ? '' : 'disabled'} aria-label="Previous">‹</button>
       <select data-chg="mon" data-k="${kind}" aria-label="Choose ${per}">${periods.map(x => `<option value="${x}"${x === k ? ' selected' : ''}>${esc(periodName(x, per))}</option>`).join('')}</select>
       <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${periods[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next">›</button>
+      <span class="fsep"></span>
+      <select data-chg="fsrc" data-k="${kind}" aria-label="Source"${ui.fsrc[kind] ? ' class="on"' : ''}><option value="">All sources</option>${filterVals(kind, rowSource).map(x => `<option${x === ui.fsrc[kind] ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <select data-chg="fown" data-k="${kind}" aria-label="Account manager"${ui.fown[kind] ? ' class="on"' : ''}><option value="">All account managers</option>${filterVals(kind, rowOwner).map(x => `<option${x === ui.fown[kind] ? ' selected' : ''}>${esc(x)}</option>`).join('')}<option value="__none"${ui.fown[kind] === '__none' ? ' selected' : ''}>Not assigned</option></select>
+      ${ui.fsrc[kind] || ui.fown[kind] ? `<button class="btn sm" type="button" data-act="fclr" data-k="${kind}">Clear filters</button>` : ''}
     </div>
     <div class="msum">${sheetSummary(kind, rows).map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
-    ${html.join('') || `<div class="card empty">Nothing in this ${per} yet.</div>`}`;
+    ${html.join('') || `<div class="card empty">${ui.fsrc[kind] || ui.fown[kind] ? 'No accounts match these filters in this ' + per + '.' : 'Nothing in this ' + per + ' yet.'}</div>`}`;
 }
 
 /* ---------- drawer: edit one account ---------- */
@@ -1024,7 +1037,8 @@ document.addEventListener('click', async e => {
     }
     case 'list-close': { const k = el.dataset.k; ui.list[k] = null; ui.q[k] = ''; const sq = $(`#v-${k} .sq`); if (sq) sq.value = ''; render(); break; }
     case 'mon': ui.anchor[el.dataset.k] = el.dataset.v; render(); break;
-    case 'per': { const k0 = el.dataset.k; ui.per[k0] = el.dataset.v; ui.anchor[k0] = (el.dataset.v === 'week' ? weekStart : el.dataset.v === 'month' ? monthStart : yearStart)(today()); saveUi(); render(); break; }
+    case 'fclr': ui.fsrc[el.dataset.k] = ''; ui.fown[el.dataset.k] = ''; render(); break;
+    case 'per': { const k0 = el.dataset.k; ui.per[k0] = el.dataset.v; ui.anchor[k0] = todayKey(k0, el.dataset.v); saveUi(); render(); break; }
     case 'lrev': act.listReview(id, el.dataset.i, el.dataset.v); break;
     case 'rev': { const a = S.accounts.find(x => x.id === id); if (a) act.review([id], a.review === el.dataset.v ? 'awaiting' : el.dataset.v); break; }
     case 'add-accounts': openAdd(false); break;
@@ -1063,6 +1077,7 @@ document.addEventListener('change', e => {
   else if (C === 'owner') act.owner([id], el.value);
   else if (C === 'wk') { ui.wk = el.value; render(); }
   else if (C === 'mon') { ui.anchor[el.dataset.k] = el.value; render(); }
+  else if (C === 'fsrc' || C === 'fown') { ui[C][el.dataset.k] = el.value; render(); }
 });
 $('#addBtn').onclick = () => openAdd(ui.view === 'drf');
 $('#modeBadge').onclick = () => { location.hash = '#settings'; };
