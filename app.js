@@ -88,9 +88,9 @@ const ui = {
   view: 'dashboard',
   dash: savedUi.dash || 'quarter',
   rpt: Object.assign({ tab: 'weekly', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
-  month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
+  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
 };
-const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt });
+const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt, per: ui.per });
 
 function fromSeed(Sd = window.DRF_SEED) {
   if (!Sd) return [];
@@ -507,8 +507,8 @@ function filtered(F) {
     (!F.from && !F.to || inR(a[F.field || 'generatedOn'], F.from, F.to)));
 }
 const SHEET = {
-  accounts: { field: 'generatedOn', title: 'Accounts', sub: 'Accounts found by marketing and shared with sales, week by week. Mark the sales review here; positive accounts move to the DRF sheet.' },
-  drf: { field: 'drfSubmittedOn', title: 'DRF', sub: 'Accounts sent for DRF, week by week. Set the owner and mark each one Approved, Rejected or Pending.' }
+  accounts: { field: 'generatedOn', title: 'Accounts shared for sales review', sub: 'Accounts found by marketing and shared with the sales team. Mark each sales review; positive ones can be shared for DR.' },
+  drf: { field: 'drfSubmittedOn', title: 'Accounts shared for DR', sub: 'Accounts shared for DR registration. Set the owner, mark Approved, Rejected or Pending, then MQL, SQL and Won.' }
 };
 function monthsWithData(field) {
   const set = new Set([monthStart(today())]);
@@ -557,19 +557,39 @@ function renderSheet(v, kind) {
     v.dataset.mounted = '1';
     v.innerHTML = `<div class="view-h"><div><h1>${cfg.title}</h1><p>${cfg.sub}</p></div>
       <div class="row no-print"><input type="search" class="sq" placeholder="Find an account in any month" aria-label="Find an account" style="width:260px">
-      <button class="btn primary" type="button" data-act="add-${kind}">+ Add ${kind === 'drf' ? 'DRF accounts' : 'accounts'}</button></div></div>
+      <button class="btn primary" type="button" data-act="add-${kind}">+ Add ${kind === 'drf' ? 'DR accounts' : 'accounts'}</button></div></div>
       <div class="sheet-body"></div>`;
     let deb; $('.sq', v).oninput = e => { clearTimeout(deb); deb = setTimeout(() => { ui.q[kind] = e.target.value; updateSheet(v, kind); }, 150); };
   }
   updateSheet(v, kind);
 }
-function monthsFor(kind) {
-  const set = new Set([monthStart(today())]);
-  for (const a of S.accounts) {
-    if (kind === 'drf') { if (a.drf !== 'none' && a.drfSubmittedOn) set.add(monthStart(a.drfSubmittedOn)); }
-    else listingsOf(a).forEach(l => l.on && set.add(monthStart(l.on)));
-  }
+function rowsIn(kind, f, t) {
+  return kind === 'accounts' ? listingRows(f, t) : S.accounts.filter(a => a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)).sort(sortBy('drfSubmittedOn'));
+}
+const rowDate = (kind, r) => kind === 'accounts' ? r.l.on : r.drfSubmittedOn;
+function periodsFor(kind, per) {
+  const keyFn = per === 'week' ? weekStart : per === 'month' ? monthStart : yearStart;
+  const set = new Set([keyFn(today())]);
+  for (const r of rowsIn(kind, '', '')) set.add(keyFn(rowDate(kind, r)));
   return [...set].sort().reverse();
+}
+const periodEnd = (k, per) => per === 'week' ? weekEnd(k) : per === 'month' ? monthEnd(k) : k.slice(0, 4) + '-12-31';
+const periodName = (k, per) => per === 'week' ? `Week ${weekNo(k)} · ${weekRange(k)} ${k.slice(0, 4)}` : per === 'month' ? monthLabel(k) : k.slice(0, 4);
+function sheetSummary(kind, rows) {
+  if (kind === 'accounts') {
+    const c = k => rows.filter(r => r.l.review === k).length, sent = new Set(rows.filter(r => r.a.drf !== 'none').map(r => r.a.id)).size;
+    return [['Shared for review', rows.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Now shared for DR', sent, 'var(--accent)']];
+  }
+  const c = k => rows.filter(a => a.drf === k).length, t = tgt(ui.per.drf === 'year' ? 'month' : ui.per.drf), tl = ui.per.drf === 'year' ? (t ? t * 12 : 0) : t;
+  return [['Shared for DR', rows.length + (tl ? `<small> / ${tl}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL / Won', `${rows.filter(a => a.mql).length} / ${rows.filter(a => a.sql).length} / ${rows.filter(a => a.won).length}`, 'var(--s1)']];
+}
+function sectionMeta(kind, rows, tg) {
+  if (kind === 'accounts') {
+    const c = r => rows.filter(x => x.l.review === r).length;
+    return `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}`;
+  }
+  const c = r => rows.filter(a => a.drf === r).length;
+  return `${rows.length} shared${tg ? ` (target ${tg}${rows.length >= tg ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending`;
 }
 function updateSheet(v, kind) {
   const cfg = SHEET[kind], body = $('.sheet-body', v), q = ui.q[kind].trim();
@@ -578,46 +598,39 @@ function updateSheet(v, kind) {
     const F = { ...list.F }; if (kind === 'drf' && !F.stage) F.stage = 'drf-any';
     const rows = filtered(F).sort(sortBy(cfg.field)).reverse();
     body.innerHTML = `<div class="listbar"><div><b>${esc(list.title)}</b> <span class="muted">· ${plural(rows.length, 'account')}</span></div>
-      <button class="btn sm" type="button" data-act="list-close" data-k="${kind}">Back to weekly view</button></div>
+      <button class="btn sm" type="button" data-act="list-close" data-k="${kind}">Back</button></div>
       ${rows.length ? (kind === 'drf' ? drfTable(rows) : accTable(rows.map(a => { const ls = listingsOf(a), i = ls.length - 1; return { a, l: ls[i], i }; }))) : '<div class="card empty">No accounts found.</div>'}`;
     return;
   }
-  const months = monthsFor(kind), m = ui.month[kind] && months.includes(ui.month[kind]) ? ui.month[kind] : months[0];
-  ui.month[kind] = m;
-  const me = monthEnd(m), idx = months.indexOf(m);
-  const monthRows = kind === 'accounts' ? listingRows(m, me) : S.accounts.filter(a => a.drf !== 'none' && inR(a.drfSubmittedOn, m, me));
-  let summary;
-  if (kind === 'accounts') {
-    const c = k => monthRows.filter(r => r.l.review === k).length, sent = new Set(monthRows.filter(r => r.a.drf !== 'none').map(r => r.a.id)).size;
-    summary = [['Accounts listed', monthRows.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Now sent for DRF', sent, 'var(--accent)']];
-  } else {
-    const c = k => monthRows.filter(a => a.drf === k).length, t = tgt('month');
-    summary = [['Sent for DRF', monthRows.length + (t ? `<small> / ${t}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL / Won', `${monthRows.filter(a => a.mql).length} / ${monthRows.filter(a => a.sql).length} / ${monthRows.filter(a => a.won).length}`, 'var(--s1)']];
+  const per = ui.per[kind], periods = periodsFor(kind, per);
+  const k = ui.anchor[kind] && periods.includes(ui.anchor[kind]) ? ui.anchor[kind] : periods[0]; ui.anchor[kind] = k;
+  const idx = periods.indexOf(k), e = periodEnd(k, per), rows = rowsIn(kind, k, e);
+  // split into sections: a week = one table, a month = its weeks, a year = its months
+  const secs = [];
+  if (per === 'week') secs.push([null, rows]);
+  else for (let s0 = k; s0 <= e;) {
+    const s1 = per === 'month' ? weekEnd(s0) : monthEnd(s0), rr = rows.filter(r => inR(rowDate(kind, r), s0, s1));
+    if (rr.length) secs.push([s0, rr]);
+    s0 = addDays(s1, 1);
   }
-  // only weeks that actually have data
-  const weeks = []; for (let k = m; k <= me; k = addDays(weekEnd(k), 1)) weeks.push(k);
-  const wk = weeks.map(k => {
-    const e = weekEnd(k);
-    const rows = kind === 'accounts' ? monthRows.filter(r => inR(r.l.on, k, e)) : monthRows.filter(a => inR(a.drfSubmittedOn, k, e)).sort(sortBy('drfSubmittedOn'));
-    if (!rows.length) return '';
-    let meta;
-    if (kind === 'accounts') {
-      const c = r => rows.filter(x => x.l.review === r).length;
-      meta = `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}`;
-    } else {
-      const c = r => rows.filter(a => a.drf === r).length, t = tgt('week');
-      meta = `${rows.length} sent${t ? ` (target ${t}${rows.length >= t ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending`;
-    }
-    return `<section class="week card"><header class="wk-h"><h2>Week ${weekNo(k)} <span class="muted">· ${weekRange(k)}</span></h2><div class="wk-m small">${meta}</div></header>
-      ${kind === 'drf' ? drfTable(rows) : accTable(rows)}</section>`;
-  }).join('');
+  const subPer = per === 'month' ? 'week' : 'month', tg = kind === 'drf' ? tgt(per === 'year' ? 'month' : per === 'month' ? 'week' : 'week') : 0;
+  const html = secs.map(([s0, rr]) => {
+    const table = kind === 'drf' ? drfTable(rr) : accTable(rr);
+    if (!s0) return `<section class="week card"><header class="wk-h"><h2>${esc(periodName(k, 'week'))}</h2><div class="wk-m small">${sectionMeta(kind, rr, kind === 'drf' ? tgt('week') : 0)}</div></header>${table}</section>`;
+    const title = subPer === 'week' ? `Week ${weekNo(s0)} <span class="muted">· ${weekRange(s0)}</span>` : esc(monthLabel(s0));
+    return per === 'year'
+      ? `<details class="week card" ${s0 === secs[secs.length - 1][0] ? 'open' : ''}><summary class="wk-h"><h2>${title}</h2><div class="wk-m small">${sectionMeta(kind, rr, tg)}</div></summary>${table}</details>`
+      : `<section class="week card"><header class="wk-h"><h2>${title}</h2><div class="wk-m small">${sectionMeta(kind, rr, tg)}</div></header>${table}</section>`;
+  });
+  if (per === 'year') html.reverse();
   body.innerHTML = `<div class="monthbar">
-      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx + 1] || ''}" ${months[idx + 1] ? '' : 'disabled'} aria-label="Previous month">‹</button>
-      <select data-chg="mon" data-k="${kind}" aria-label="Month">${months.map(x => `<option value="${x}"${x === m ? ' selected' : ''}>${monthLabel(x)}</option>`).join('')}</select>
-      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${months[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next month">›</button>
+      <div class="seg" role="group" aria-label="Period">${[['week', 'Week'], ['month', 'Month'], ['year', 'Year']].map(([p0, l]) => `<button type="button" class="acc" data-act="per" data-k="${kind}" data-v="${p0}" aria-pressed="${per === p0}">${l}</button>`).join('')}</div>
+      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${periods[idx + 1] || ''}" ${periods[idx + 1] ? '' : 'disabled'} aria-label="Previous">‹</button>
+      <select data-chg="mon" data-k="${kind}" aria-label="Choose ${per}">${periods.map(x => `<option value="${x}"${x === k ? ' selected' : ''}>${esc(periodName(x, per))}</option>`).join('')}</select>
+      <button class="btn sm" type="button" data-act="mon" data-k="${kind}" data-v="${periods[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next">›</button>
     </div>
-    <div class="msum">${summary.map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
-    ${wk || '<div class="card empty">Nothing this month yet.</div>'}`;
+    <div class="msum">${sheetSummary(kind, rows).map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
+    ${html.join('') || `<div class="card empty">Nothing in this ${per} yet.</div>`}`;
 }
 
 /* ---------- drawer: edit one account ---------- */
@@ -792,7 +805,7 @@ function periodRows(bs, g, target, cell, meter) {
   }).join('');
 }
 function renderTrends(v) {
-  const [f, t] = rptRange(), g = ui.rpt.grain, bs = buckets(f, t, g), tot = stats(f, t), target = tgt(g);
+  const [f, t] = rptRange(), g = ui.rpt.grain, bs = buckets(f, t, g).filter(b => g !== "week" || b.gen || b.rev || b.drf), tot = stats(f, t), target = tgt(g);
   const srcRows = groupRows(a => a.source, f, t), ownRows = groupRows(a => a.owner || 'No owner', f, t);
   const cell = (n, filt, title) => n ? `<td class="r clk" data-act="goto" data-f='${esc(JSON.stringify(filt))}' data-t="${esc(title || '')}">${n}</td>` : `<td class="r muted">0</td>`;
   const meter = (n, tg) => tg ? `<span class="meter"><i class="${n >= tg ? 'hit' : ''}" style="width:${Math.min(100, n / tg * 100)}%"></i></span>` : '';
@@ -1010,7 +1023,8 @@ document.addEventListener('click', async e => {
       if (location.hash === '#' + kind) render(); else location.hash = '#' + kind; break;
     }
     case 'list-close': { const k = el.dataset.k; ui.list[k] = null; ui.q[k] = ''; const sq = $(`#v-${k} .sq`); if (sq) sq.value = ''; render(); break; }
-    case 'mon': ui.month[el.dataset.k] = el.dataset.v; render(); break;
+    case 'mon': ui.anchor[el.dataset.k] = el.dataset.v; render(); break;
+    case 'per': { const k0 = el.dataset.k; ui.per[k0] = el.dataset.v; ui.anchor[k0] = (el.dataset.v === 'week' ? weekStart : el.dataset.v === 'month' ? monthStart : yearStart)(today()); saveUi(); render(); break; }
     case 'lrev': act.listReview(id, el.dataset.i, el.dataset.v); break;
     case 'rev': { const a = S.accounts.find(x => x.id === id); if (a) act.review([id], a.review === el.dataset.v ? 'awaiting' : el.dataset.v); break; }
     case 'add-accounts': openAdd(false); break;
@@ -1048,7 +1062,7 @@ document.addEventListener('change', e => {
   if (C === 'review') act.review([id], el.value);
   else if (C === 'owner') act.owner([id], el.value);
   else if (C === 'wk') { ui.wk = el.value; render(); }
-  else if (C === 'mon') { ui.month[el.dataset.k] = el.value; render(); }
+  else if (C === 'mon') { ui.anchor[el.dataset.k] = el.value; render(); }
 });
 $('#addBtn').onclick = () => openAdd(ui.view === 'drf');
 $('#modeBadge').onclick = () => { location.hash = '#settings'; };

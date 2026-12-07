@@ -250,6 +250,9 @@ details summary{cursor:pointer;font-weight:500}
 .stg{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:grid;gap:2px}
 .stg:hover{border-color:var(--accent)}.stg span{font-size:13px;color:var(--muted)}.stg b{font-family:Literata,serif;font-size:24px;font-variant-numeric:tabular-nums}
 .lrow{align-items:end}
+details.week>summary{list-style:none;cursor:pointer}details.week>summary::-webkit-details-marker{display:none}
+details.week:not([open])>summary{margin-bottom:0}details.week>summary h2::before{content:'▸ ';color:var(--muted)}details.week[open]>summary h2::before{content:'▾ '}
+.monthbar{flex-wrap:wrap}.monthbar .seg button{min-height:40px;padding:0 14px;font-size:14px}
 @media print{.top,.no-print,.filters,.bulk{display:none!important}main{padding:0}.card{break-inside:avoid;border-color:#ccc}}
 @media(prefers-reduced-motion:no-preference){.drawer{animation:slide .18s ease-out}@keyframes slide{from{transform:translateX(24px);opacity:.6}}}
 </style>
@@ -262,8 +265,8 @@ details summary{cursor:pointer;font-weight:500}
   </div>
   <nav class="nav" aria-label="Views">
     <a href="#dashboard" data-v="dashboard">Dashboard</a>
-    <a href="#accounts" data-v="accounts">Accounts</a>
-    <a href="#drf" data-v="drf">DRF</a>
+    <a href="#drf" data-v="drf">Shared for DR</a>
+    <a href="#accounts" data-v="accounts">Shared for sales review</a>
     <a href="#reports" data-v="reports">Reports</a>
     <a href="#settings" data-v="settings">Settings</a>
   </nav>
