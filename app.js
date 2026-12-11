@@ -88,7 +88,7 @@ const ui = {
   view: 'dashboard',
   dash: savedUi.dash || 'quarter',
   rpt: Object.assign({ tab: 'weekly', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
-  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, q: { accounts: '', drf: '' }, fsrc: { accounts: '', drf: '' }, fown: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
+  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, vis: { per: 'month', anchor: '', cty: '', ind: '', src: '', sort: 'last' }, q: { accounts: '', drf: '' }, fsrc: { accounts: '', drf: '' }, fown: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
 };
 const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt, per: ui.per });
 
@@ -122,7 +122,7 @@ const LocalStore = {
     if (!Array.isArray(d)) { d = fromSeed(); LS.set(K_DATA, d); }
     S.accounts = d;
     const st = LS.get(K_SET); if (st) S.settings = Object.assign(DEFAULT_SETTINGS(), st);
-    S.mode = 'demo'; S.ready = true; render();
+    this.loadVisits?.(); S.mode = 'demo'; S.ready = true; render();
   },
   persist() { if (!LS.set(K_DATA, S.accounts)) toast('This browser blocks saving, so changes last until you reload.'); },
   async add(docs) { S.accounts.push(...docs); this.persist(); },
@@ -166,7 +166,8 @@ const FirebaseStore = {
     const u2 = onSnapshot(doc(this.db, 'meta', 'settings'), d => {
       if (d.exists()) S.settings = Object.assign(DEFAULT_SETTINGS(), d.data()); if (S.ready) render();
     }, fbError);
-    this.unsub = () => { u1(); u2(); u3(); };
+    const u4 = this.listenVisits();
+    this.unsub = () => { u1(); u2(); u3(); u4(); };
   },
   signIn(email, pw) { return this.m.signInWithEmailAndPassword(this.auth, email, pw); },
   google() { return this.m.signInWithPopup(this.auth, new this.m.GoogleAuthProvider()); },
@@ -366,8 +367,388 @@ function lineChart(el, bs, series) {
 }
 const legendStack = target => `<div class="legend"><span><i class="sw" style="background:var(--ok)"></i>Approved</span><span><i class="sw" style="background:var(--warn)"></i>Pending</span><span><i class="sw" style="background:var(--bad)"></i>Rejected</span>${target ? '<span><i class="ln"></i>Target</span>' : ''}</div>`;
 
+/* ---------- web visitors (Leadfeeder uploads) ---------- */
+// Stored as one row per company per day: VS.rows[`${date}_${companyKey}`]; company profiles in VS.co[companyKey].
+// Firebase: meta/visits-YYYY-MM-1 (days 1-15) and -2 (16-31) hold { rows }, meta/visit-companies holds { co }.
+const VS = { rows: {}, co: {}, ready: false };
+const K_VIS = 'drf-tracker:visits:v1';
+const slug = s => String(s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 80);
+const visDoc = d => `visits-${d.slice(0, 7)}-${+d.slice(8, 10) <= 15 ? 1 : 2}`;
+
+LocalStore.loadVisits = function () { const v = LS.get(K_VIS) || {}; VS.rows = v.rows || {}; VS.co = v.co || {}; VS.ready = true; };
+LocalStore.saveVisits = async function (rows, co) {
+  Object.assign(VS.rows, rows); for (const k in co) VS.co[k] = { ...VS.co[k], ...co[k] };
+  if (!LS.set(K_VIS, { rows: VS.rows, co: VS.co })) toast('This browser blocks saving, so visitor data lasts until you reload.');
+};
+LocalStore.removeVisits = async function (keys) { keys.forEach(k => delete VS.rows[k]); LS.set(K_VIS, { rows: VS.rows, co: VS.co }); };
+FirebaseStore.saveVisits = async function (rows, co) {
+  const { doc, writeBatch } = this.m, groups = {};
+  for (const [k, r] of Object.entries(rows)) (groups[visDoc(r.d)] ||= {})[k] = r;
+  const ops = Object.entries(groups).map(([id, rr]) => [doc(this.db, 'meta', id), { rows: rr }]);
+  if (Object.keys(co).length) ops.push([doc(this.db, 'meta', 'visit-companies'), { co }]);
+  for (let i = 0; i < ops.length; i += 400) { const b = writeBatch(this.db); ops.slice(i, i + 400).forEach(([ref, data]) => b.set(ref, data, { merge: true })); await b.commit(); }
+};
+FirebaseStore.removeVisits = async function (keys) {
+  const { doc, writeBatch, FieldPath, deleteField } = this.m;
+  for (let i = 0; i < keys.length; i += 400) { const b = writeBatch(this.db); keys.slice(i, i + 400).forEach(k => b.update(doc(this.db, 'meta', visDoc(k.slice(0, 10))), new FieldPath('rows', k), deleteField())); await b.commit(); }
+};
+FirebaseStore.listenVisits = function () {
+  const { collection, onSnapshot } = this.m;
+  return onSnapshot(collection(this.db, 'meta'), snap => {
+    const rows = {}, co = {};
+    snap.docs.forEach(d => { if (d.id.startsWith('visits-')) Object.assign(rows, d.data().rows || {}); else if (d.id === 'visit-companies') Object.assign(co, d.data().co || {}); });
+    VS.rows = rows; VS.co = co; VS.ready = true; if (S.ready && ui.view === 'visitors') render();
+  }, () => { VS.ready = true; });
+};
+
+/* reading files */
+let xlsxP;
+const loadXlsx = () => xlsxP ||= new Promise((ok, bad) => {
+  if (window.XLSX) return ok(window.XLSX);
+  const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+  s.onload = () => ok(window.XLSX); s.onerror = () => { xlsxP = null; bad(new Error('Could not load the Excel reader. Check your internet connection, or upload a CSV.')); };
+  document.head.append(s);
+});
+function parseCsv(text) {
+  text = text.replace(/^﻿/, '');
+  const first = text.split(/\r?\n/, 1)[0] || '';
+  const sep = [',', ';', '\t'].map(c => [c, first.split(c).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true;
+    else if (c === sep) { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+async function readSheet(file) {
+  if (/\.(csv|txt|tsv)$/i.test(file.name)) return parseCsv(await file.text());
+  const X = await loadXlsx();
+  const wb = X.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+  let best = [];
+  for (const n of wb.SheetNames) { const r = X.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: '' }); if (r.length > best.length) best = r; }
+  return best;
+}
+const num = v => typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(/[, ]/g, '')) || 0;
+function toSec(v) {
+  if (v instanceof Date) return v.getHours() * 3600 + v.getMinutes() * 60 + v.getSeconds();
+  if (typeof v === 'number') return v > 0 && v < 1 ? Math.round(v * 86400) : Math.round(v);
+  const s = String(v ?? '').trim(); if (!s) return 0;
+  if (/^\d+(:\d+){1,2}$/.test(s)) return s.split(':').reduce((t, x) => t * 60 + +x, 0);
+  const h = s.match(/(\d+)\s*h/), m = s.match(/(\d+)\s*m(?!s)/), sc = s.match(/(\d+)\s*s/);
+  if (h || m || sc) return (h ? +h[1] * 3600 : 0) + (m ? +m[1] * 60 : 0) + (sc ? +sc[1] : 0);
+  return Math.round(num(s));
+}
+function toDay(v, dmy) {
+  if (v instanceof Date) return isNaN(v) ? '' : iso(v);
+  if (typeof v === 'number') return v > 20000 && v < 80000 ? new Date(Math.round((v - 25569) * 864e5)).toISOString().slice(0, 10) : '';
+  const s = String(v ?? '').trim(); if (!s) return '';
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/);
+  if (m) { let a = +m[1], b = +m[2], y = +m[3]; if (y < 100) y += 2000; let d = dmy ? a : b, mo = dmy ? b : a; if (mo > 12) [d, mo] = [mo, d]; return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`; }
+  const t = Date.parse(s); return isNaN(t) ? '' : iso(new Date(t));
+}
+const VCOLS = {
+  name: ['name', 'company name', 'company', 'lead name', 'organization'],
+  cid: ['company id', 'lead id'],
+  last: ['last visit', 'last seen', 'last visit date', 'latest visit', 'last visited'],
+  vdate: ['visit start date', 'visit started date', 'visit date', 'date'],
+  vtime: ['visit start time', 'time'],
+  vid: ['visit id'],
+  url: ['url', 'page url', 'page', 'page path'],
+  vis: ['number of visits', 'visits', 'sessions'],
+  pv: ['number of pageviews', 'pageviews', 'page views'],
+  sec: ["visits' length", 'visits length', 'visit length', 'time on page', 'duration'],
+  src: ['source'],
+  med: ['medium'],
+  lp: ['landing page path', 'landing page'],
+  ind: ['industry', 'lead industry'],
+  emp: ['employee range', 'approx. employees', 'employees', 'company size', 'employee count'],
+  cty: ['country', 'lead country', 'visit country'],
+  city: ['city', 'lead city', 'visit city'],
+  reg: ['region', 'lead region'],
+  web: ['web address', 'website', 'website url', 'domain', 'lead website url'],
+  li: ['linkedin page', 'linkedin'],
+  link: ['dealfront view link', 'leadfeeder link', 'link'],
+  who: ['assignee'],
+  tags: ['tags']
+};
+const VLABEL = { name: 'Company name', last: 'Last visit (date)', vdate: 'Visit date', vtime: 'Visit time', vid: 'Visit ID', url: 'Page URL', vis: 'Visits', pv: 'Pageviews', sec: 'Time on site', src: 'Source', med: 'Medium', lp: 'Landing page', ind: 'Industry', emp: 'Company size', cty: 'Country', city: 'City', web: 'Website' };
+const normH = h => String(h ?? '').toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+function detectHeader(rows) {
+  let best = { i: -1, map: {}, n: 0 };
+  for (let i = 0; i < Math.min(rows.length, 15); i++) {
+    const hs = rows[i].map(normH), map = {}, used = new Set();
+    for (const [f, syn] of Object.entries(VCOLS)) for (const s of syn) { const j = hs.indexOf(s); if (j >= 0 && !used.has(j)) { map[f] = j; used.add(j); break; } }
+    const n = Object.keys(map).length; if (n > best.n) best = { i, map, n };
+  }
+  return best;
+}
+const pathOf = u => { let s = String(u || '').trim(); if (!s) return ''; s = s.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0]; if (s.length > 1) s = s.replace(/\/+$/, ''); return s || '/'; };
+function buildVisits(rows, hi, map) {
+  const type = map.vid != null || (map.url != null && map.vdate != null) ? 'visit' : 'company';
+  const dateCol = type === 'visit' ? map.vdate : map.last;
+  if (map.name == null) return { error: 'No company name column found. Pick it below.' , type };
+  if (dateCol == null) return { error: `No ${type === 'visit' ? 'visit date' : '"Last visit"'} column found. Pick it below.`, type };
+  const data = rows.slice(hi + 1).filter(r => r && r.some(c => String(c ?? '').trim()));
+  const ds = data.map(r => String(r[dateCol] ?? '')).filter(s => /^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}/.test(s));
+  const dmy = !ds.some(s => +s.split(/[./-]/)[1] > 12) || ds.some(s => +s.split(/[./-]/)[0] > 12);
+  const get = (r, f) => map[f] == null ? '' : r[map[f]];
+  const str = (r, f) => String(get(r, f) ?? '').trim();
+  const out = {}, co = {}; let skipped = 0;
+  const prof = (r, ck) => {
+    const p = { n: str(r, 'name') }; for (const f of ['cid', 'ind', 'emp', 'cty', 'city', 'reg', 'web', 'li', 'link', 'who', 'tags']) { const v = str(r, f); if (v && v !== 'N/A') p[f] = v.slice(0, 300); }
+    co[ck] = { ...co[ck], ...p };
+  };
+  const srcOf = r => [str(r, 'src'), str(r, 'med')].filter(Boolean).join(' / ');
+  if (type === 'company') {
+    for (const r of data) {
+      const n = str(r, 'name'), d = toDay(get(r, 'last'), dmy); if (!n || !d) { skipped++; continue; }
+      const ck = slug(n); if (!ck) { skipped++; continue; } prof(r, ck);
+      const k = `${d}_${ck}`, o = out[k];
+      const row = { d, ck, n, ex: 'c', vis: num(get(r, 'vis')) || 1, pv: num(get(r, 'pv')), sec: toSec(get(r, 'sec')), src: srcOf(r), lp: pathOf(str(r, 'lp')) };
+      out[k] = o ? { ...o, vis: o.vis + row.vis, pv: o.pv + row.pv, sec: o.sec + row.sec } : row;
+    }
+  } else {
+    const g = {};
+    for (const r of data) {
+      const n = str(r, 'name'), d = toDay(get(r, 'vdate'), dmy); if (!n || !d) { skipped++; continue; }
+      const ck = slug(n); if (!ck) { skipped++; continue; } prof(r, ck);
+      const k = `${d}_${ck}`, x = g[k] ||= { d, ck, n, visits: new Set(), pv: 0, sec: 0, pages: {}, first: null };
+      const t = str(r, 'vtime'), vid = str(r, 'vid') || (d + t);
+      x.visits.add(vid); x.pv++; x.sec += toSec(get(r, 'sec'));
+      const p = pathOf(str(r, 'url')); if (p) x.pages[p] = (x.pages[p] || 0) + 1;
+      if (!x.first || t < x.first.t) x.first = { t, src: srcOf(r), lp: p };
+    }
+    for (const [k, x] of Object.entries(g)) out[k] = { d: x.d, ck: x.ck, n: x.n, ex: 'v', vis: x.visits.size, pv: x.pv, sec: x.sec, src: x.first?.src || '', lp: x.first?.lp || '',
+      pages: Object.entries(x.pages).sort((a, b) => b[1] - a[1]).slice(0, 30).map(([p, c]) => ({ p, c })) };
+  }
+  // merge with what is already stored: a visit export (page-level) beats a company export for the same company and day
+  let added = 0, updated = 0;
+  for (const [k, r] of Object.entries(out)) {
+    const e = VS.rows[k]; if (!e) { added++; continue; } updated++;
+    if (r.ex === 'c' && e.ex === 'v') out[k] = { ...e, src: e.src || r.src, lp: e.lp || r.lp };
+    else if (r.ex === 'v' && e.ex === 'c') out[k] = { ...r, src: r.src || e.src, lp: r.lp || e.lp };
+  }
+  const dates = Object.values(out).map(r => r.d).sort();
+  return { type, rows: out, co, added, updated, skipped, from: dates[0], to: dates[dates.length - 1], companies: new Set(Object.values(out).map(r => r.ck)).size, total: data.length };
+}
+
+function openVisitImport(file) {
+  const l = $('#layer');
+  l.innerHTML = `<div class="scrim" data-act="close"></div><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="viT">
+    <header><div><h2 id="viT">Import web visitors</h2><p class="small muted" style="margin:4px 0 0">${esc(file.name)}</p></div><button class="x" data-act="close" aria-label="Close">×</button></header>
+    <div class="body" id="viB"><p class="muted">Reading the file…</p></div>
+    <footer><button class="btn" type="button" data-act="close">Cancel</button><button class="btn primary" type="button" id="viGo" disabled>Import</button></footer></div>`;
+  let rows, hdr, map, res;
+  const show = () => {
+    res = buildVisits(rows, hdr.i, map);
+    const heads = (rows[hdr.i] || []).map((h, j) => [String(j), String(h || `Column ${j + 1}`)]);
+    const fields = ['name', res.type === 'visit' ? 'vdate' : 'last', 'vis', 'pv', 'sec', 'src', 'med', ...(res.type === 'visit' ? ['url', 'vid'] : ['lp']), 'cty', 'city', 'ind', 'emp', 'web'];
+    const sample = res.rows ? Object.values(res.rows).sort((a, b) => b.d < a.d ? -1 : 1).slice(0, 6) : [];
+    $('#viB').innerHTML = `
+      ${res.error ? `<div class="dup bad-t"><b>${esc(res.error)}</b></div>` : `<div class="vi-sum">
+        <div><div class="k">File type</div><div class="v sm">${res.type === 'visit' ? 'Visit export (page views)' : 'Company export'}</div></div>
+        <div><div class="k">Dates</div><div class="v sm">${res.from ? `${fmtShort(res.from)} – ${fmtShort(res.to)} ${res.to.slice(0, 4)}` : '—'}</div></div>
+        <div><div class="k">Companies</div><div class="v">${res.companies}</div></div>
+        <div><div class="k">New day records</div><div class="v">${res.added}</div></div>
+        <div><div class="k">Already imported</div><div class="v">${res.updated}</div></div></div>
+        <p class="small muted" style="margin:8px 0 0">${res.updated ? `${res.updated} company-days were in an earlier upload and will be updated, not counted twice. ` : ''}${res.skipped ? `${res.skipped} rows have no company name or date and will be skipped. ` : ''}${res.type === 'company' ? 'Company exports count each company on its “Last visit” date. For page-by-page analytics, upload the Visit export too.' : ''}</p>`}
+      <details class="vi-map" ${res.error ? 'open' : ''}><summary>Columns (${Object.keys(map).length} matched automatically)</summary>
+        <div class="vi-grid">${fields.map(f => `<label class="f"><span>${VLABEL[f]}</span><select data-vf="${f}">${opts(heads, map[f] == null ? '' : String(map[f]), '— not in file —')}</select></label>`).join('')}</div></details>
+      ${sample.length ? `<h3 class="small muted" style="margin:14px 0 6px;font-weight:600">Preview</h3><div class="tbl-wrap"><table class="sheet"><thead><tr><th>Date</th><th>Company</th><th class="r">Visits</th><th class="r">Pageviews</th><th>Source</th></tr></thead><tbody>${sample.map(r => `<tr><td class="num">${fmtShort(r.d)}</td><td>${esc(r.n)}</td><td class="r num">${r.vis}</td><td class="r num">${r.pv || '—'}</td><td>${esc(r.src || '—')}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+    $('#viGo').disabled = !!res.error || !res.rows || !Object.keys(res.rows).length;
+    $('#viGo').textContent = res.rows ? `Import ${plural(Object.keys(res.rows).length, 'record')}` : 'Import';
+    $$('#viB [data-vf]').forEach(s => s.onchange = () => { const f = s.dataset.vf; if (s.value === '') delete map[f]; else map[f] = +s.value; show(); });
+  };
+  readSheet(file).then(r => {
+    rows = r; hdr = detectHeader(rows);
+    if (hdr.i < 0) { hdr = { i: 0, map: {} }; }
+    map = { ...hdr.map }; show();
+  }).catch(err => { $('#viB').innerHTML = `<div class="dup bad-t"><b>Could not read this file.</b> ${esc(err.message)}</div>`; });
+  $('#viGo').onclick = async () => {
+    const b = $('#viGo'); b.disabled = true; b.textContent = 'Importing…';
+    try {
+      await store.saveVisits(res.rows, res.co); closeLayer();
+      ui.vis.anchor = vKey(res.to, ui.vis.per); render();
+      toast(`Imported ${res.companies} ${res.companies === 1 ? 'company' : 'companies'} from ${fmtShort(res.from)} to ${fmtShort(res.to)}`);
+    } catch (err) { b.disabled = false; b.textContent = 'Try again'; toast('Could not import: ' + err.message); }
+  };
+}
+
+/* analytics */
+const vKey = (d, per) => per === 'day' ? d : per === 'week' ? weekStart(d) : per === 'month' ? monthStart(d) : yearStart(d);
+const vName = (k, per) => per === 'day' ? `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][D(k).getDay()]} ${fmtShort(k)} ${k.slice(0, 4)}` : per === 'week' ? `Week ${weekNo(k)} · ${weekRange(k)} ${k.slice(0, 4)}` : per === 'month' ? monthLabel(k) : k.slice(0, 4);
+const vEnd = (k, per) => per === 'day' ? k : per === 'week' ? weekEnd(k) : per === 'month' ? monthEnd(k) : k.slice(0, 4) + '-12-31';
+const dur = s => { s = Math.round(s || 0); if (!s) return '—'; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${String(x).padStart(2, '0')}s` : `${x}s`; };
+const vSrc = r => r.src || 'Not recorded';
+function vRowsAll() { return Object.entries(VS.rows).map(([k, r]) => ({ k, ...r, co: VS.co[r.ck] || {} })); }
+const vPass = r => (!ui.vis.cty || (r.co.cty || 'Unknown') === ui.vis.cty) && (!ui.vis.ind || (r.co.ind || 'Unknown') === ui.vis.ind) && (!ui.vis.src || vSrc(r) === ui.vis.src);
+function hbars(title, items, total, unit) {
+  const top = items.slice(0, 8), more = items.length - top.length;
+  return `<div class="card"><h2 class="h3">${title}</h2>${top.length ? `<div class="hb">${top.map(([l, c, sub]) => { const p = total ? Math.round(c / total * 100) : 0;
+    return `<div class="hb-r" title="${esc(l)}: ${c} ${unit}${sub ? ' · ' + esc(sub) : ''}"><i style="width:${Math.max(p, 1)}%"></i><span class="l">${esc(l)}</span><span class="c num">${c}<small> · ${p}%</small></span></div>`; }).join('')}</div>${more > 0 ? `<p class="small muted" style="margin:8px 0 0">+ ${more} more</p>` : ''}` : '<p class="muted small" style="margin:0">No data for this period.</p>'}</div>`;
+}
+function countBy(rows, fn) { const m = new Map(); for (const r of rows) { const k = fn(r) || 'Unknown'; if (!m.has(k)) m.set(k, new Set()); m.get(k).add(r.ck); } return [...m].map(([k, s]) => [k, s.size]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])); }
+function vBarChart(el, bs) {
+  mountChart(el, (svg, W, H) => {
+    const m = { l: 30, r: 8, t: 18, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+    let { top, step } = niceTicks(Math.max(1, ...bs.map(b => b.c))); if (step % 1) { step = Math.ceil(step); top = Math.ceil(top / step) * step; }
+    const y = v => m.t + ih - v / top * ih, n = bs.length || 1, bw = iw / n, barW = Math.max(6, Math.min(40, bw * .62));
+    const every = Math.ceil(n / Math.max(1, Math.floor(iw / 56)));
+    let s = '';
+    for (let v = 0; v <= top + 1e-9; v += step) { const yy = y(v); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yy}" y2="${yy}" stroke="var(--line)"/><text x="${m.l - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="var(--faint)">${Math.round(v)}</text>`; }
+    bs.forEach((b, i) => {
+      const x = m.l + bw * i + (bw - barW) / 2, h = y(0) - y(b.c);
+      if (b.c) s += `<path d="${topRound(x, y(b.c), barW, h, 4)}" fill="var(--accent)"/>`;
+      if (b.c && n <= 16) s += `<text x="${x + barW / 2}" y="${y(b.c) - 5}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)" stroke="var(--bg)" stroke-width="3" paint-order="stroke">${b.c}</text>`;
+      if (i % every === 0) s += `<text x="${x + barW / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(b.label)}</text>`;
+      s += `<rect data-i="${i}" x="${m.l + bw * i}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent"/>`;
+    });
+    s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--line2)"/>`;
+    svg.innerHTML = s;
+    svg.onmousemove = e => { const i = e.target.dataset?.i; if (i === undefined) return hideTip(); const b = bs[i];
+      showTip(`<b>${esc(b.full)}</b><div class="tr"><span>Companies</span><b>${b.c}</b></div><div class="tr"><span>Visits</span><span>${b.v}</span></div><div class="tr"><span>Pageviews</span><span>${b.pv}</span></div>`, e.clientX, e.clientY); };
+    svg.onmouseleave = hideTip;
+  });
+}
+function vCompanies(rows) {
+  const m = new Map();
+  for (const r of rows) {
+    const x = m.get(r.ck) || { ck: r.ck, n: r.co.n || r.n, co: r.co, vis: 0, pv: 0, sec: 0, last: '', first: '9', src: '', pages: {}, days: 0 };
+    x.vis += r.vis || 0; x.pv += r.pv || 0; x.sec += r.sec || 0; x.days++;
+    if (r.d >= x.last) { x.last = r.d; x.src = r.src || x.src; } if (r.d < x.first) x.first = r.d;
+    (r.pages || []).forEach(p => { x.pages[p.p] = (x.pages[p.p] || 0) + p.c; }); if (r.lp && !r.pages) x.pages[r.lp] = (x.pages[r.lp] || 0) + 1;
+    m.set(r.ck, x);
+  }
+  return [...m.values()];
+}
+const acctByKey = () => new Map(S.accounts.map(a => [a.nameKey || keyOf(a.name), a]));
+function renderVisitors(v) {
+  ui.vis ||= { per: 'month', anchor: '', cty: '', ind: '', src: '', sort: 'last' };
+  const all = vRowsAll(), per = ui.vis.per;
+  const head = `<div class="view-h"><div><h1>Web visitors</h1><p>Companies visiting the website, from Leadfeeder exports. Upload an Excel or CSV export and it adds to the analytics.</p></div>
+    <div class="row no-print"><input type="file" id="viFile" accept=".xlsx,.xls,.csv,.txt" hidden>
+    <button class="btn primary" type="button" data-vact="upload">↑ Upload Leadfeeder export</button></div></div>`;
+  if (!VS.ready) { v.innerHTML = head + '<div class="card empty">Loading visitor data…</div>'; return vWire(v); }
+  if (!all.length) {
+    v.innerHTML = head + `<div class="card vi-empty" data-drop="1"><h2>No visitor data yet</h2>
+      <ol><li>In Leadfeeder, open <b>Web Visitors → All companies</b> and pick a date range (e.g. Last 7 days).</li>
+      <li>Click the <b>download</b> icon and export as <b>Excel</b> or <b>CSV</b>. Choose <b>Companies</b> for company analytics, or <b>Visits</b> to also get page-by-page analytics. You can upload both.</li>
+      <li>Upload the file here, or drag it onto this box. Uploading the same dates again won't double count.</li></ol>
+      <button class="btn primary" type="button" data-vact="upload">↑ Upload Leadfeeder export</button></div>`;
+    return vWire(v);
+  }
+  const periods = [...new Set(all.map(r => vKey(r.d, per)))].sort().reverse();
+  const k = periods.includes(ui.vis.anchor) ? ui.vis.anchor : periods[0]; ui.vis.anchor = k;
+  const idx = periods.indexOf(k), e = vEnd(k, per);
+  const inP = all.filter(r => r.d >= k && r.d <= e), rows = inP.filter(vPass);
+  const firstSeen = new Map(); for (const r of all) if (!firstSeen.has(r.ck) || r.d < firstSeen.get(r.ck)) firstSeen.set(r.ck, r.d);
+  const cos = vCompanies(rows), acc = acctByKey();
+  const nCo = cos.length, visits = rows.reduce((t, r) => t + (r.vis || 0), 0), pvs = rows.reduce((t, r) => t + (r.pv || 0), 0), secs = rows.reduce((t, r) => t + (r.sec || 0), 0);
+  const elapsed = per === 'day' ? 1 : Math.max(1, daysIn(k, e < today() ? e : today()) + 1);
+  const fresh = cos.filter(c => firstSeen.get(c.ck) >= k).length, inTracker = cos.filter(c => acc.has(keyOf(c.n))).length;
+  // trend buckets (only ones with data)
+  let chart = '';
+  if (per !== 'day') {
+    const sub = per === 'year' ? 'month' : 'day', g = new Map();
+    for (const r of rows) { const sk = sub === 'month' ? monthStart(r.d) : r.d; const x = g.get(sk) || { set: new Set(), v: 0, pv: 0 }; x.set.add(r.ck); x.v += r.vis || 0; x.pv += r.pv || 0; g.set(sk, x); }
+    const bs = [...g.keys()].sort().map(sk => { const x = g.get(sk); return { label: sub === 'month' ? MON[+sk.slice(5, 7) - 1] : fmtShort(sk), full: sub === 'month' ? monthLabel(sk) : vName(sk, 'day'), c: x.set.size, v: x.v, pv: x.pv }; });
+    chart = `<div class="card"><h2 class="h3">Companies visiting per ${sub}</h2><div class="fig" id="viChart" style="height:220px"><svg role="img" aria-label="Unique companies per ${sub}"></svg></div></div>`;
+    setTimeout(() => { const el = $('#viChart'); if (el) vBarChart(el, bs); });
+  }
+  const pageItems = (() => { const m = new Map(); for (const r of rows) { const ps = r.pages?.length ? r.pages : r.lp ? [{ p: r.lp, c: r.pv || 1 }] : []; for (const p of ps) { const x = m.get(p.p) || { c: 0, s: new Set() }; x.c += p.c; x.s.add(r.ck); m.set(p.p, x); } } return [...m].map(([p, x]) => [p, x.s.size, `${x.c} views`]).sort((a, b) => b[1] - a[1]); })();
+  const hasPages = rows.some(r => r.pages?.length);
+  const fv = (key, fn) => [...new Set(inP.map(fn))].sort((a, b) => a.localeCompare(b));
+  const sorter = { last: (a, b) => b.last.localeCompare(a.last) || b.vis - a.vis, visits: (a, b) => b.vis - a.vis, pv: (a, b) => b.pv - a.pv, time: (a, b) => b.sec - a.sec, name: (a, b) => a.n.localeCompare(b.n) }[ui.vis.sort] || ((a, b) => 0);
+  cos.sort(sorter);
+  const anyF = ui.vis.cty || ui.vis.ind || ui.vis.src;
+  v.innerHTML = head + `
+    <div class="monthbar no-print">
+      <div class="seg" role="group" aria-label="Period">${[['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']].map(([p0, l]) => `<button type="button" class="acc" data-vact="per" data-v="${p0}" aria-pressed="${per === p0}">${l}</button>`).join('')}</div>
+      <button class="btn sm" type="button" data-vact="go" data-v="${periods[idx + 1] || ''}" ${periods[idx + 1] ? '' : 'disabled'} aria-label="Previous">‹</button>
+      <select data-vchg="anchor" aria-label="Choose ${per}">${periods.map(x => `<option value="${x}"${x === k ? ' selected' : ''}>${esc(vName(x, per))}</option>`).join('')}</select>
+      <button class="btn sm" type="button" data-vact="go" data-v="${periods[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next">›</button>
+      <span class="fsep"></span>
+      <select data-vchg="cty" aria-label="Country"${ui.vis.cty ? ' class="on"' : ''}><option value="">All countries</option>${fv('cty', r => r.co.cty || 'Unknown').map(x => `<option${x === ui.vis.cty ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <select data-vchg="ind" aria-label="Industry"${ui.vis.ind ? ' class="on"' : ''}><option value="">All industries</option>${fv('ind', r => r.co.ind || 'Unknown').map(x => `<option${x === ui.vis.ind ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <select data-vchg="src" aria-label="Traffic source"${ui.vis.src ? ' class="on"' : ''}><option value="">All sources</option>${fv('src', vSrc).map(x => `<option${x === ui.vis.src ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      ${anyF ? '<button class="btn sm" type="button" data-vact="fclr">Clear filters</button>' : ''}
+    </div>
+    <div class="msum">${[['Companies', nCo, 'var(--accent)'], ['Visits', visits, ''], ['Pageviews', pvs || '—', ''], [per === 'day' ? 'Time on site' : per === 'year' ? 'Avg companies / month' : 'Avg companies / day', per === 'day' ? dur(secs) : per === 'year' ? (nCo / Math.max(1, new Set(rows.map(r => r.d.slice(0, 7))).size)).toFixed(1).replace(/\.0$/, '') : (nCo / elapsed).toFixed(1).replace(/\.0$/, ''), ''], ['New this ' + per, fresh, 'var(--ok)'], ['Already in tracker', inTracker, 'var(--s1)']].map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
+    ${!rows.length ? `<div class="card empty">No visitors match these filters in this ${per}.</div>` : `
+    ${chart}
+    <div class="grid g3 vi-cards">
+      ${hbars('Top countries', countBy(rows, r => r.co.cty), nCo, 'companies')}
+      ${hbars('Top industries', countBy(rows, r => r.co.ind), nCo, 'companies')}
+      ${hbars('Top traffic sources', countBy(rows, vSrc), nCo, 'companies')}
+      ${hbars(hasPages ? 'Top pages' : 'Top landing pages', pageItems, nCo, 'companies')}
+      ${hbars('Top cities', countBy(rows, r => r.co.city), nCo, 'companies')}
+      ${hbars('Company size', countBy(rows, r => r.co.emp), nCo, 'companies')}
+    </div>
+    <div class="card" style="margin-top:16px;padding:0">
+      <div class="listbar" style="padding:14px 18px;margin:0"><div><b>Companies this ${per}</b> <span class="muted">· ${nCo}</span></div>
+        <div class="no-print" style="display:flex;gap:8px;align-items:center"><label class="small muted" for="viSort">Sort</label><select id="viSort" data-vchg="sort" style="width:auto;min-height:32px;font-size:13px">${[['last', 'Last seen'], ['visits', 'Most visits'], ['pv', 'Most pageviews'], ['time', 'Most time'], ['name', 'Name']].map(([a, b]) => `<option value="${a}"${ui.vis.sort === a ? ' selected' : ''}>${b}</option>`).join('')}</select>
+        <button class="btn sm" type="button" data-vact="csv">Download CSV</button></div></div>
+      <div class="tbl-wrap"><table class="stack sheet vi-tbl"><thead><tr><th class="r" style="width:40px">#</th><th>Company</th><th>Location</th><th>Industry</th><th class="r">Visits</th><th class="r">Pages</th><th class="r">Time</th><th>Source</th><th>Last seen</th><th>Top page</th><th>In tracker</th></tr></thead><tbody>${cos.map((c, i) => {
+        const a = acc.get(keyOf(c.n)), tp = Object.entries(c.pages).sort((x, y) => y[1] - x[1])[0], isNew = firstSeen.get(c.ck) >= k;
+        return `<tr><td class="r muted">${i + 1}</td>
+          <td class="nm"><b>${esc(c.n)}</b>${isNew ? ' <span class="pill acc" style="font-size:11px;padding:0 7px">New</span>' : ''}${c.co.web ? `<span class="src">${esc(c.co.web.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, ''))}</span>` : ''}</td>
+          <td data-l="Location">${esc([c.co.city, c.co.cty].filter(Boolean).join(', ') || '—')}</td>
+          <td data-l="Industry">${esc(c.co.ind || '—')}</td>
+          <td data-l="Visits" class="r num">${c.vis}</td><td data-l="Pages" class="r num">${c.pv || '—'}</td><td data-l="Time" class="r num">${dur(c.sec)}</td>
+          <td data-l="Source">${esc(c.src || '—')}</td>
+          <td data-l="Last seen" class="num">${fmtShort(c.last)}${c.days > 1 ? `<span class="src">${c.days} days</span>` : ''}</td>
+          <td data-l="Top page" class="vi-page">${tp ? `<span title="${esc(tp[0])}">${esc(tp[0])}</span>` : '—'}</td>
+          <td data-l="In tracker">${a ? `<button type="button" class="linkish" data-act="open" data-id="${esc(a.id)}">${stagePill(a)}</button>` : `<button class="btn sm" type="button" data-vact="send" data-ck="${esc(c.ck)}">Send to sales review</button>`}</td></tr>`; }).join('')}</tbody></table></div></div>`}
+    ${isOwner() || S.mode === 'demo' ? `<p class="small muted no-print" style="margin-top:18px">Uploaded the wrong file? <button type="button" class="linkish danger-t" data-vact="wipe">Delete all visitor data for ${esc(vName(k, per))}</button></p>` : ''}`;
+  v._vis = { cos, rows, inP, k, per };
+  vWire(v);
+}
+function vWire(v) {
+  const file = $('#viFile', v);
+  if (file) file.onchange = () => { const f = file.files[0]; file.value = ''; if (f) openVisitImport(f); };
+  v.onclick = async e => {
+    const el = e.target.closest('[data-vact]'); if (!el) return;
+    const A = el.dataset.vact, st = v._vis;
+    if (A === 'upload') return file?.click();
+    if (A === 'per') { ui.vis.per = el.dataset.v; ui.vis.anchor = ''; return render(); }
+    if (A === 'go') { ui.vis.anchor = el.dataset.v; return render(); }
+    if (A === 'fclr') { ui.vis.cty = ui.vis.ind = ui.vis.src = ''; return render(); }
+    if (A === 'csv') {
+      const q = x => `"${String(x ?? '').replace(/"/g, '""')}"`;
+      const lines = [['Company', 'Website', 'City', 'Country', 'Industry', 'Company size', 'Visits', 'Pageviews', 'Time (sec)', 'Source', 'First seen', 'Last seen', 'Top page'], ...st.cos.map(c => [c.n, c.co.web, c.co.city, c.co.cty, c.co.ind, c.co.emp, c.vis, c.pv, c.sec, c.src, c.first, c.last, (Object.entries(c.pages).sort((x, y) => y[1] - x[1])[0] || [''])[0]])];
+      return download(`web-visitors-${st.k}-${st.per}.csv`, lines.map(r => r.map(q).join(',')).join('\n'));
+    }
+    if (A === 'send') {
+      const c = st.cos.find(x => x.ck === el.dataset.ck); if (!c) return;
+      if (acctByKey().has(keyOf(c.n))) return toast(`${c.n} is already in the tracker`);
+      const at = nowISO(), d = today(), tp = (Object.entries(c.pages).sort((x, y) => y[1] - x[1])[0] || [])[0];
+      const desc = `Visited the website ${plural(c.vis, 'time')}${c.pv ? `, ${c.pv} pageviews` : ''} (${fmtShort(c.first)}–${fmtShort(c.last)})${tp ? `; top page ${tp}` : ''}${c.co.ind ? `. ${c.co.ind}` : ''}${c.co.city ? `, ${c.co.city}` : ''}.`;
+      const doc0 = { id: newId(), name: c.n, nameKey: keyOf(c.n), description: desc, source: 'Leadfeeder', generatedOn: c.first, sharedOn: d, listings: [{ on: d, source: 'Leadfeeder', review: 'awaiting' }],
+        review: 'awaiting', reviewedOn: '', owner: '', drf: 'none', drfSubmittedOn: '', drfDecidedOn: '', mql: false, mqlOn: '', sql: false, sqlOn: '', won: false, wonOn: '', notes: '',
+        createdAt: at, updatedAt: at, updatedBy: who(), history: [{ at, by: who(), text: 'Added from Web visitors and sent to sales' }] };
+      el.disabled = true;
+      try { await store.add([doc0]); refresh(); toast(`${c.n} sent to sales review`); } catch (err) { el.disabled = false; toast('Could not add: ' + err.message); }
+      return;
+    }
+    if (A === 'wipe') {
+      if (!el.classList.contains('armed')) { el.classList.add('armed'); el.textContent = `Click again to delete ${st.inP.length} records for ${vName(st.k, st.per)}`; setTimeout(() => { if (el.isConnected) { el.classList.remove('armed'); el.textContent = `Delete all visitor data for ${vName(st.k, st.per)}`; } }, 5000); return; }
+      try { await store.removeVisits(st.inP.map(r => r.k)); ui.vis.anchor = ''; render(); toast('Deleted visitor data for ' + vName(st.k, st.per)); } catch (err) { toast('Could not delete: ' + err.message); }
+    }
+  };
+  v.onchange = e => { const el = e.target.closest('[data-vchg]'); if (!el) return; ui.vis[el.dataset.vchg] = el.value; render(); };
+  v.ondragover = e => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); v.classList.add('dropping'); } };
+  v.ondragleave = e => { if (e.target === v || !v.contains(e.relatedTarget)) v.classList.remove('dropping'); };
+  v.ondrop = e => { e.preventDefault(); v.classList.remove('dropping'); const f = e.dataTransfer?.files?.[0]; if (f) openVisitImport(f); };
+}
+
 /* ---------- routing / render ---------- */
-const VIEWS = ['dashboard', 'accounts', 'drf', 'reports', 'settings'];
+const VIEWS = ['dashboard', 'accounts', 'drf', 'visitors', 'reports', 'settings'];
 function route() { const h = location.hash.slice(1); ui.view = VIEWS.includes(h) ? h : 'dashboard'; render(); window.scrollTo(0, 0); }
 function render() {
   $('#boot')?.remove();
@@ -375,13 +756,13 @@ function render() {
   badge.textContent = S.mode === 'firebase' ? (S.user ? 'Live · Firebase' : S.authKnown ? 'Firebase · signed out' : 'Connecting…') : 'Demo · this browser';
   badge.classList.toggle('live', S.mode === 'firebase' && !!S.user);
   const needLogin = S.mode === 'firebase' && S.authKnown && (!S.user || S.needVerify || S.denied);
-  $('#addBtn').classList.toggle('hidden', needLogin || !S.ready || ui.view === 'accounts' || ui.view === 'drf');
+  $('#addBtn').classList.toggle('hidden', needLogin || !S.ready || ui.view === 'accounts' || ui.view === 'drf' || ui.view === 'visitors');
   $$('.nav a').forEach(a => { if (a.dataset.v === ui.view && !needLogin) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   $$('main>section').forEach(s => s.classList.add('hidden'));
   if (needLogin) { const v = $('#v-login'); v.classList.remove('hidden'); renderLogin(v); return; }
   if (!S.ready) { const v = $('#v-login'); v.classList.remove('hidden'); v.innerHTML = '<p class="muted">Loading your accounts…</p>'; return; }
   const v = $('#v-' + ui.view); v.classList.remove('hidden');
-  ({ dashboard: renderDashboard, accounts: x => renderSheet(x, 'accounts'), drf: x => renderSheet(x, 'drf'), reports: renderReports, settings: renderSettings })[ui.view](v);
+  ({ dashboard: renderDashboard, accounts: x => renderSheet(x, 'accounts'), drf: x => renderSheet(x, 'drf'), visitors: renderVisitors, reports: renderReports, settings: renderSettings })[ui.view](v);
 }
 
 /* ---------- login ---------- */
