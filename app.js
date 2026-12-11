@@ -53,10 +53,10 @@ const LS = {
 const K_DATA = 'drf-tracker:demo:v1', K_SET = 'drf-tracker:demo-settings:v1', K_CFG = 'drf-tracker:firebase-config', K_UI = 'drf-tracker:ui:v1';
 
 /* ---------- vocabulary ---------- */
-const REVIEW = { awaiting: 'Awaiting review', positive: 'Positive', negative: 'Negative', hold: 'On hold' };
+const REVIEW = { awaiting: 'Awaiting review', positive: 'Positive', negative: 'Negative', hold: 'On hold', irrelevant: 'Found not relevant' };
 const DRF = { none: 'Not sent', pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
 const STAGES = [['won', 'Won'], ['sql', 'SQL'], ['mql', 'MQL'], ['new', 'New (not shared)'], ['with-sales', 'With sales'], ['shortlisted', 'Shortlisted for DRF'], ['dropped', 'Not a fit'], ['drf-pending', 'DRF pending'], ['drf-approved', 'DRF approved'], ['drf-rejected', 'DRF rejected'], ['drf-any', 'Any DRF submitted'], ['approved-no-mql', 'Approved, not MQL'], ['stale-pending', 'DRF pending 30+ days']];
-const stageOf = a => a.won ? 'won' : a.sql ? 'sql' : a.mql ? 'mql' : a.drf && a.drf !== 'none' ? 'drf-' + a.drf : a.review === 'positive' ? 'shortlisted' : a.review === 'negative' ? 'dropped' : !a.sharedOn ? 'new' : 'with-sales';
+const stageOf = a => a.won ? 'won' : a.sql ? 'sql' : a.mql ? 'mql' : a.drf && a.drf !== 'none' ? 'drf-' + a.drf : a.review === 'positive' ? 'shortlisted' : a.review === 'negative' || a.review === 'irrelevant' ? 'dropped' : !a.sharedOn ? 'new' : 'with-sales';
 const matchStage = (a, s) => {
   if (!s) return true;
   if (s === 'drf-any') return a.drf !== 'none';
@@ -260,9 +260,9 @@ const act = {
 
 /* ---------- stats ---------- */
 function stats(f, t, list = S.accounts) {
-  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 };
+  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, irr: 0, drf: 0, ap: 0, rj: 0, pe: 0, mql: 0, sql: 0 };
   for (const a of list) {
-    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[l.review]]++; } }
+    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold', irrelevant: 'irr' }[l.review]]++; } }
     if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; r[{ approved: 'ap', rejected: 'rj', pending: 'pe' }[a.drf]]++; if (a.mql) r.mql++; if (a.sql) r.sql++; }
   }
   return r;
@@ -515,7 +515,7 @@ function monthsWithData(field) {
   for (const a of S.accounts) if (a[field]) set.add(monthStart(a[field]));
   return [...set].sort().reverse();
 }
-const reviewSeg = (a, i, cur) => `<span class="seg">${[['positive', 'Positive', 'a'], ['negative', 'Negative', 'r'], ['hold', 'On hold', 'p']].map(([k, l, c]) => `<button type="button" class="${c}" data-act="lrev" data-id="${esc(a.id)}" data-i="${i}" data-v="${k}" aria-pressed="${cur === k}">${l}</button>`).join('')}</span>`;
+const reviewSeg = (a, i, cur) => `<span class="seg">${[['positive', 'Positive', 'a'], ['negative', 'Negative', 'r'], ['hold', 'On hold', 'p'], ['irrelevant', 'Found not relevant', 'n']].map(([k, l, c]) => `<button type="button" class="${c}" data-act="lrev" title="${k === 'irrelevant' ? 'Found not relevant' : l}" data-id="${esc(a.id)}" data-i="${i}" data-v="${k}" aria-pressed="${cur === k}">${l}</button>`).join('')}</span>`;
 const drfSeg = a => `<span class="seg">${['pending', 'approved', 'rejected'].map(k => `<button type="button" class="${k[0]}" data-act="drf" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.drf === k}">${DRF[k]}</button>`).join('')}</span>`;
 const drfNext = a => a.drf !== 'none' ? `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}DRF ${DRF[a.drf].toLowerCase()}</span>`
   : a.review === 'positive' ? `<button class="btn sm primary" type="button" data-act="drf" data-id="${esc(a.id)}" data-v="pending">Send for DRF</button>` : '<span class="muted small">—</span>';
@@ -589,7 +589,7 @@ const rangeTxt = rows => { const ds = rows.map(r => r.l.on).sort(), a = ds[0], b
 function sheetSummary(kind, rows) {
   if (kind === 'accounts') {
     const c = k => rows.filter(r => r.l.review === k).length, sent = new Set(rows.filter(r => r.a.drf !== 'none').map(r => r.a.id)).size;
-    return [['Shared for review', rows.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ['Awaiting review', c('awaiting'), 'var(--none)'], ['Now shared for DR', sent, 'var(--accent)']];
+    return [['Shared for review', rows.length, ''], ['Positive', c('positive'), 'var(--ok)'], ['Negative', c('negative'), 'var(--bad)'], ['On hold', c('hold'), 'var(--warn)'], ...(c('irrelevant') ? [['Not relevant', c('irrelevant'), 'var(--none)']] : []), ['Awaiting review', c('awaiting'), 'var(--none)'], ['Now shared for DR', sent, 'var(--accent)']];
   }
   const c = k => rows.filter(a => a.drf === k).length, t = tgt(ui.per.drf === 'year' ? 'month' : ui.per.drf), tl = ui.per.drf === 'year' ? (t ? t * 12 : 0) : t;
   return [['Shared for DR', rows.length + (tl ? `<small> / ${tl}</small>` : ''), 'var(--accent)'], ['Approved', c('approved'), 'var(--ok)'], ['Rejected', c('rejected'), 'var(--bad)'], ['Pending', c('pending'), 'var(--warn)'], ['Approval rate', pctTxt(c('approved'), c('approved') + c('rejected')), ''], ['MQL / SQL / Won', `${rows.filter(a => a.mql).length} / ${rows.filter(a => a.sql).length} / ${rows.filter(a => a.won).length}`, 'var(--s1)']];
@@ -597,7 +597,7 @@ function sheetSummary(kind, rows) {
 function sectionMeta(kind, rows, tg) {
   if (kind === 'accounts') {
     const c = r => rows.filter(x => x.l.review === r).length;
-    return `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}`;
+    return `${plural(rows.length, 'account')} · <span class="ok-t">${c('positive')} positive</span> · ${c('negative')} negative${c('hold') ? ` · ${c('hold')} on hold` : ''}${c('irrelevant') ? ` · ${c('irrelevant')} not relevant` : ''}${c('awaiting') ? ` · <b>${c('awaiting')} awaiting review</b>` : ''}`;
   }
   const c = r => rows.filter(a => a.drf === r).length;
   return `${rows.length} shared${tg ? ` (target ${tg}${rows.length >= tg ? ' ✓' : ''})` : ''} · <span class="ok-t">${c('approved')} approved</span> · <span class="bad-t">${c('rejected')} rejected</span> · ${c('pending')} pending`;
@@ -652,7 +652,7 @@ function journey(a) {
   const steps = [
     ['Account found', a.generatedOn, a.source ? `Source: ${a.source}` : '', 'done'],
     ['Sent to sales team', a.sharedOn, '', a.sharedOn ? 'done' : ''],
-    ...(ls.length ? ls.map((l, i) => [ls.length > 1 ? `Sales review ${i + 1}` : 'Sales review', l.on, REVIEW[l.review] + (l.source && l.source !== a.source ? ` · via ${l.source}` : ''), l.review === 'positive' ? 'done' : l.review === 'negative' ? 'bad' : 'wait'])
+    ...(ls.length ? ls.map((l, i) => [ls.length > 1 ? `Sales review ${i + 1}` : 'Sales review', l.on, REVIEW[l.review] + (l.source && l.source !== a.source ? ` · via ${l.source}` : ''), l.review === 'positive' ? 'done' : l.review === 'negative' || l.review === 'irrelevant' ? 'bad' : 'wait'])
       : [['Sales review', a.reviewedOn, REVIEW[a.review] || '', a.review === 'positive' ? 'done' : a.review === 'negative' ? 'bad' : 'wait']]),
     ['Shared for DRF', a.drfSubmittedOn, a.owner ? `Owner: ${a.owner}` : '', a.drf !== 'none' ? 'done' : ''],
     [a.drf === 'rejected' ? 'DRF rejected' : 'DRF approved', a.drfDecidedOn, dec ? (a.drfDecidedOn ? '' : 'Decided, date not recorded') : a.drf === 'pending' ? 'Waiting for decision' : '', a.drf === 'approved' ? 'done' : a.drf === 'rejected' ? 'bad' : a.drf === 'pending' ? 'wait' : ''],
@@ -871,9 +871,9 @@ function download(name, text, type = 'text/csv') {
 /* ---------- weekly review ---------- */
 const decidedOn = a => a.drfDecidedOn || (a.drf === 'approved' || a.drf === 'rejected' ? a.drfSubmittedOn : '');
 function weekStats(f, t) {
-  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, drf: 0, ap: 0, rj: 0, sentPending: 0 };
+  const r = { gen: 0, rev: 0, pos: 0, neg: 0, hold: 0, irr: 0, drf: 0, ap: 0, rj: 0, sentPending: 0 };
   for (const a of S.accounts) {
-    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold' }[l.review]]++; } }
+    for (const l of listingsOf(a)) if (inR(l.on, f, t)) { r.gen++; if (l.review !== 'awaiting') { r.rev++; r[{ positive: 'pos', negative: 'neg', hold: 'hold', irrelevant: 'irr' }[l.review]]++; } }
     if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { r.drf++; if (a.drf === 'pending') r.sentPending++; }
     if (inR(decidedOn(a), f, t)) { if (a.drf === 'approved') r.ap++; if (a.drf === 'rejected') r.rj++; }
   }
