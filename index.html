@@ -232,6 +232,12 @@ details summary{cursor:pointer;font-weight:500}
 .sheet td{padding:8px 10px}.sheet td.nm{min-width:180px}
 .note-c button{all:unset;cursor:pointer;font-size:13px;color:var(--muted);max-width:260px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .note-c button:hover{color:var(--ink);text-decoration:underline}
+.intent-c{min-width:230px}
+.intent-c textarea{width:100%;min-width:220px;font:inherit;font-size:13px;line-height:1.35;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);resize:vertical;min-height:34px;color:var(--ink)}
+.intent-c textarea:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 1px var(--accent)}
+.intent-c textarea::placeholder{color:var(--muted)}
+td select.inl[data-chg=owner]{max-width:200px}
+.intent-c textarea:placeholder-shown{border-style:dashed}
 .listbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:var(--accent-bg);border-radius:8px;margin-bottom:12px}
 .rpt tr.mrow td{background:var(--panel);font-weight:600;border-top:1px solid var(--line2)}
 .rpt tr.wrow td:first-child{padding-left:22px}

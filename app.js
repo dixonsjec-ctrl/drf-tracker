@@ -243,6 +243,7 @@ const act = {
     }, v === 'pending' ? 'Sent for DRF' : `DRF → ${DRF[v]}`),
   share: ids => mutate(ids, a => ({ sharedOn: a.sharedOn || today() }), 'Shared with sales'),
   owner: (ids, o) => mutate(ids, () => ({ owner: o }), `Owner → ${o || 'none'}`),
+  desc: (id, t) => mutate([id], () => ({ description: t }), 'Intent updated'),
   flag: (id, f) => {
     const a = S.accounts.find(x => x.id === id); if (!a) return;
     const v = !a[f], t = today(), on = k => a[k + 'On'] || t;
@@ -535,9 +536,10 @@ function accTable(rows) {
 const flagBtns = a => `<span style="display:inline-flex;gap:4px">${[['mql', 'MQL'], ['sql', 'SQL'], ['won', 'Won']].map(([f, l]) => `<button type="button" class="flag" data-act="flag" data-f="${f}" data-id="${esc(a.id)}" aria-pressed="${!!a[f]}" title="${a[f + 'On'] ? l + ' on ' + fmt(a[f + 'On']) : ''}">${l}</button>`).join('')}</span>`;
 function drfTable(list) {
   const owners = ownersList();
-  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL / Won</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Intent of the account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL / Won</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
     <td class="r muted">${i + 1}</td>
     <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
+    <td data-l="Intent" class="intent-c"><textarea rows="2" data-chg="desc" data-id="${esc(a.id)}" placeholder="Add intent…" aria-label="Intent of ${esc(a.name)}">${esc(a.description || '')}</textarea></td>
     <td data-l="Sent on" class="num">${fmtShort(a.drfSubmittedOn)}</td>
     <td data-l="Owner"><select class="inl" data-chg="owner" data-id="${esc(a.id)}" aria-label="Account owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, 'Choose…')}</select></td>
     <td data-l="Status">${drfSeg(a)}</td>
@@ -1075,6 +1077,7 @@ document.addEventListener('change', e => {
   const C = el.dataset.chg, id = el.dataset.id;
   if (C === 'review') act.review([id], el.value);
   else if (C === 'owner') act.owner([id], el.value);
+  else if (C === 'desc') { const a = S.accounts.find(x => x.id === id), t = el.value.trim(); if (a && (a.description || '') !== t) act.desc(id, t); }
   else if (C === 'wk') { ui.wk = el.value; render(); }
   else if (C === 'mon') { ui.anchor[el.dataset.k] = el.value; render(); }
   else if (C === 'fsrc' || C === 'fown') { ui[C][el.dataset.k] = el.value; render(); }
