@@ -305,7 +305,14 @@ details.week:not([open])>summary{margin-bottom:0}details.week>summary h2::before
 <div id="layer"></div>
 <div id="tip" class="tip hidden" role="status"></div>
 
-<script src="firebase-config.js"></script>
-<script src="app.js"></script>
+<script>
+/* always load the newest code: version.txt is fetched fresh, then the scripts with ?v=<version> */
+(async () => {
+  let v = Date.now();
+  try { v = (await (await fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })).text()).trim() || v; } catch (e) {}
+  const load = src => new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src + '?v=' + encodeURIComponent(v); s.onload = ok; s.onerror = bad; document.body.append(s); });
+  await load('firebase-config.js'); await load('app.js');
+})();
+</script>
 </body>
 </html>
