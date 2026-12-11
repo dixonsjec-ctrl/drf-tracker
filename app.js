@@ -520,9 +520,22 @@ const reviewSeg = (a, i, cur) => `<span class="seg">${[['positive', 'Positive', 
 const drfSeg = a => `<span class="seg">${['pending', 'approved', 'rejected'].map(k => `<button type="button" class="${k[0]}" data-act="drf" data-id="${esc(a.id)}" data-v="${k}" aria-pressed="${a.drf === k}">${DRF[k]}</button>`).join('')}</span>`;
 const drfNext = a => a.drf !== 'none' ? `<span class="pill ${{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]}">${ICON[{ approved: 'ok', rejected: 'bad', pending: 'warn' }[a.drf]]}DRF ${DRF[a.drf].toLowerCase()}</span>`
   : a.review === 'positive' ? `<button class="btn sm primary" type="button" data-act="drf" data-id="${esc(a.id)}" data-v="pending">Send for DRF</button>` : '<span class="muted small">—</span>';
+const delBtn = a => `<button type="button" class="del-b" data-act="del" data-id="${esc(a.id)}" aria-label="Delete ${esc(a.name)}" title="Delete account"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+async function deleteAccount(id, btn) {
+  const a = S.accounts.find(x => x.id === id); if (!a) return;
+  if (!btn.classList.contains('armed')) {
+    document.querySelectorAll('.del-b.armed').forEach(b => b.classList.remove('armed'));
+    btn.classList.add('armed'); setTimeout(() => btn.classList.remove('armed'), 4500); toast(`Click the red bin again to delete ${a.name}`); return;
+  }
+  const copy = JSON.parse(JSON.stringify(a));
+  try {
+    await store.remove(id); refresh();
+    toast(`Deleted ${a.name}`, 'Undo', async () => { try { await store.add([copy]); refresh(); toast(`Restored ${copy.name}`); } catch (err) { toast('Could not restore: ' + err.message); } });
+  } catch (err) { toast('Could not delete: ' + err.message); }
+}
 // rows: [{a, l (listing), i (listing index)}]
 function accTable(rows) {
-  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Source</th><th>Added</th><th>Sales review</th><th>Now</th></tr></thead><tbody>${rows.map(({ a, l, i }, n) => {
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Source</th><th>Added</th><th>Sales review</th><th>Now</th><th class="no-print" style="width:44px"><span class="sr">Delete</span></th></tr></thead><tbody>${rows.map(({ a, l, i }, n) => {
     const times = listingsOf(a).length;
     return `<tr>
     <td class="r muted">${n + 1}</td>
@@ -530,13 +543,14 @@ function accTable(rows) {
     <td data-l="Source">${esc(l ? l.source : a.source)}</td>
     <td data-l="Added" class="num">${fmtShort(l ? l.on : a.generatedOn)}</td>
     <td data-l="Review">${l ? reviewSeg(a, i, l.review) : `<span class="pill">${esc(REVIEW[a.review] || '')}</span>`}</td>
-    <td data-l="Now">${['won', 'sql', 'mql'].includes(stageOf(a)) ? stagePill(a) : drfNext(a)}</td></tr>`;
+    <td data-l="Now">${['won', 'sql', 'mql'].includes(stageOf(a)) ? stagePill(a) : drfNext(a)}</td>
+    <td class="del-c no-print">${delBtn(a)}</td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 const flagBtns = a => `<span style="display:inline-flex;gap:4px">${[['mql', 'MQL'], ['sql', 'SQL'], ['won', 'Won']].map(([f, l]) => `<button type="button" class="flag" data-act="flag" data-f="${f}" data-id="${esc(a.id)}" aria-pressed="${!!a[f]}" title="${a[f + 'On'] ? l + ' on ' + fmt(a[f + 'On']) : ''}">${l}</button>`).join('')}</span>`;
 function drfTable(list) {
   const owners = ownersList();
-  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Intent of the account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL / Won</th><th>Notes</th></tr></thead><tbody>${list.map((a, i) => `<tr>
+  return `<div class="tbl-wrap"><table class="stack sheet"><thead><tr><th class="r" style="width:40px">#</th><th>Account</th><th>Intent of the account</th><th>Sent on</th><th>Account owner</th><th>DRF status</th><th>MQL / SQL / Won</th><th>Notes</th><th class="no-print" style="width:44px"><span class="sr">Delete</span></th></tr></thead><tbody>${list.map((a, i) => `<tr>
     <td class="r muted">${i + 1}</td>
     <td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td>
     <td data-l="Intent" class="intent-c"><textarea rows="2" data-chg="desc" data-id="${esc(a.id)}" placeholder="Add intent…" aria-label="Intent of ${esc(a.name)}">${esc(a.description || '')}</textarea></td>
@@ -544,7 +558,8 @@ function drfTable(list) {
     <td data-l="Owner"><select class="inl" data-chg="owner" data-id="${esc(a.id)}" aria-label="Account owner">${opts(owners.includes(a.owner) || !a.owner ? owners : [...owners, a.owner], a.owner, 'Choose…')}</select></td>
     <td data-l="Status">${drfSeg(a)}</td>
     <td data-l="Progress">${flagBtns(a)}</td>
-    <td data-l="Notes" class="note-c"><button type="button" data-act="open" data-id="${esc(a.id)}" title="${esc(a.notes)}">${a.notes ? esc(a.notes.length > 60 ? a.notes.slice(0, 58) + '…' : a.notes) : '<span class="muted">Add note</span>'}</button></td></tr>`).join('')}</tbody></table></div>`;
+    <td data-l="Notes" class="note-c"><button type="button" data-act="open" data-id="${esc(a.id)}" title="${esc(a.notes)}">${a.notes ? esc(a.notes.length > 60 ? a.notes.slice(0, 58) + '…' : a.notes) : '<span class="muted">Add note</span>'}</button></td>
+    <td class="del-c no-print">${delBtn(a)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 const sortBy = field => (a, b) => (a[field] || '') < (b[field] || '') ? -1 : (a[field] || '') > (b[field] || '') ? 1 : a.name.localeCompare(b.name);
 function listingRows(f, t) {
@@ -1027,6 +1042,7 @@ document.addEventListener('click', async e => {
   const A = el.dataset.act, id = el.dataset.id;
   switch (A) {
     case 'open': openDrawer(id); break;
+    case 'del': deleteAccount(id, el); break;
     case 'close': closeLayer(); break;
     case 'drf': act.drf([id], el.dataset.v); break;
     case 'flag': act.flag(id, el.dataset.f); break;

@@ -232,6 +232,12 @@ details summary{cursor:pointer;font-weight:500}
 .sheet td{padding:8px 10px}.sheet td.nm{min-width:180px}
 .note-c button{all:unset;cursor:pointer;font-size:13px;color:var(--muted);max-width:260px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .note-c button:hover{color:var(--ink);text-decoration:underline}
+.del-c{width:44px;text-align:right}
+.del-b{display:inline-flex;align-items:center;gap:5px;border:1px solid transparent;background:none;color:var(--muted);border-radius:7px;padding:5px 7px;cursor:pointer;font:inherit;font-size:12.5px;min-height:30px;white-space:nowrap}
+.del-b:hover{color:var(--bad-ink);background:var(--bad-bg)}
+.del-b.armed{color:#fff;background:var(--bad,#dc3c3d);border-color:var(--bad,#dc3c3d);font-weight:600}
+.del-b:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .intent-c{min-width:230px}
 .intent-c textarea{width:100%;min-width:220px;font:inherit;font-size:13px;line-height:1.35;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);resize:vertical;min-height:34px;color:var(--ink)}
 .intent-c textarea:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 1px var(--accent)}
