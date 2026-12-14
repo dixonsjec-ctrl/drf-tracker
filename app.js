@@ -87,8 +87,8 @@ const savedUi = LS.get(K_UI) || {};
 const ui = {
   view: 'dashboard',
   dash: savedUi.dash || 'quarter',
-  rpt: Object.assign({ tab: 'weekly', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
-  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, vis: { per: 'month', anchor: '', cty: '', ind: '', src: '', sort: 'last' }, q: { accounts: '', drf: '' }, fsrc: { accounts: '', drf: '' }, fown: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
+  rpt: Object.assign({ tab: 'process', preset: '6m', grain: 'month', from: '', to: '' }, savedUi.rpt), wk: '',
+  per: Object.assign({ accounts: 'month', drf: 'month' }, savedUi.per), anchor: { accounts: '', drf: '' }, month: { accounts: '', drf: '' }, proc: '', vis: { per: 'month', anchor: '', cty: '', ind: '', src: '', sort: 'last' }, q: { accounts: '', drf: '' }, fsrc: { accounts: '', drf: '' }, fown: { accounts: '', drf: '' }, list: { accounts: null, drf: null }
 };
 const saveUi = () => LS.set(K_UI, { dash: ui.dash, rpt: ui.rpt, per: ui.per });
 
@@ -255,7 +255,7 @@ const act = {
   },
   listReview: (id, i, v) => {
     const a = S.accounts.find(x => x.id === id); if (!a) return;
-    const ls = listingsOf(a).map((l, j) => j === +i ? { ...l, review: l.review === v ? 'awaiting' : v } : l);
+    const ls = listingsOf(a).map((l, j) => { if (j !== +i) return l; const r = l.review === v ? 'awaiting' : v, o = { ...l, review: r }; if (r === 'awaiting') delete o.rOn; else o.rOn = today(); return o; });
     return mutate([id], x => ({ listings: ls, ...reviewSummary(ls, x), sharedOn: x.sharedOn || today() }), `Sales review → ${REVIEW[ls[+i].review]}`);
   }
 };
@@ -297,7 +297,7 @@ const hideTip = () => tip.classList.add('hidden');
 const opts = (arr, cur, blank) => (blank !== undefined ? `<option value="">${esc(blank)}</option>` : '') + arr.map(o => { const [v, l] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`; }).join('');
 const ownersList = () => [...new Set([...S.settings.owners, ...S.accounts.map(a => a.owner).filter(Boolean)])].sort();
 const sourcesList = () => [...new Set([...S.settings.sources, ...S.accounts.map(a => a.source).filter(Boolean)])];
-const tgt = g => +S.settings.targets?.[g] || 0;
+const tgt = g => { const d = PT().drf; return g === 'week' ? d.w : g === 'month' ? d.m : g === 'quarter' ? d.m * 3 : 0; };
 
 /* ---------- charts ---------- */
 const niceTicks = v => { const step = niceMax(Math.max(v, 1) / 4); const top = Math.max(step, Math.ceil(v / step) * step); return { top, step: step < 1 ? 1 : step }; };
@@ -861,7 +861,7 @@ function renderDashboard(v) {
     <div style="display:flex;gap:10px;align-items:center"><span class="n">${list.length}</span>${list.length ? `<button class="btn sm" data-act="goto" data-f='${esc(JSON.stringify({ stage }))}' data-t="${esc(t)}">Open</button>` : ''}</div></div>`;
   const last12 = (() => { const t2 = today(); const f2 = monthStart(addDays(monthStart(t2), -334)); return buckets(f2, t2, 'month'); })();
 
-  v.innerHTML = `<div class="view-h"><div><h1>DRF pipeline</h1><p>${st.drf} accounts sent for DRF ${ui.dash === 'all' ? 'so far' : pLabel}${target ? `, against a target of ${target}` : ''}. ${st.ap} approved, ${st.rj} rejected, ${st.pe} still pending.</p></div>
+  v.innerHTML = processSection() + `<div class="view-h" style="margin-top:28px"><div><h1 style="font-size:26px">DRF pipeline</h1><p>${st.drf} accounts sent for DRF ${ui.dash === 'all' ? 'so far' : pLabel}${target ? `, against a target of ${target}` : ''}. ${st.ap} approved, ${st.rj} rejected, ${st.pe} still pending.</p></div>
     <div class="chips" role="group" aria-label="Period">${PERIODS.map(([k, l]) => `<button class="chip" type="button" data-act="period" data-v="${k}" aria-pressed="${k === ui.dash}">${l}</button>`).join('')}</div></div>
     <div class="kpis">${kp.map(([k, val, d, c]) => `<div class="kpi"><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${k}</div><div class="v">${val}</div>${d}</div>`).join('')}</div>
     <div class="grid g-dash">
@@ -877,6 +877,152 @@ function renderDashboard(v) {
       ${att('DRF approved, not yet marked MQL', 'All approved accounts are MQL', L.nomql, 'approved-no-mql')}
     </div></div>`;
   stackChart($('#dashChart'), last12, tgt('month'));
+}
+
+/* ---------- the monthly process: fetched → shared with sales → reviewed → shared for DR → DR approved ---------- */
+// Each step is counted by the date that step happened, so a DR approved this month counts this month
+// even when the account was fetched or shared for DR last month.
+const PROC_DEF = { fetched: { w: 15, m: 60 }, shared: { w: 15, m: 60 }, reviewed: { w: 15, m: 60 }, drf: { w: 15, w2: 20, m: 60, m2: 80 }, approved: { w: 3, m: 13 } };
+const PSTEPS = [
+  ['fetched', 'Accounts fetched', 'Found from any source (date found)'],
+  ['shared', 'Shared with sales', 'Sent to sales for review'],
+  ['reviewed', 'Reviewed by sales', 'Sales gave Positive / Negative / On hold'],
+  ['drf', 'Shared for DR', 'DR / DRF submitted'],
+  ['approved', 'DR approved', 'Approval received (any submit date)']
+];
+const PT = () => { const p = S.settings.process || {}, o = {}; for (const k in PROC_DEF) o[k] = { ...PROC_DEF[k], ...(p[k] || {}) }; return o; };
+const reviewedOn = l => l.rOn || l.on;
+function procCounts(f, t) {
+  const c = { fetched: 0, shared: 0, reviewed: 0, pos: 0, drf: 0, approved: 0, rejected: 0, L: { fetched: [], shared: [], reviewed: [], drf: [], approved: [] } };
+  for (const a of S.accounts) {
+    if (inR(a.generatedOn, f, t)) { c.fetched++; c.L.fetched.push(a); }
+    const ls = listingsOf(a);
+    const sh = ls.filter(l => inR(l.on, f, t)).length; if (sh) { c.shared += sh; c.L.shared.push(a); }
+    const rv = ls.filter(l => l.review !== 'awaiting' && inR(reviewedOn(l), f, t)); if (rv.length) { c.reviewed += rv.length; c.pos += rv.filter(l => l.review === 'positive').length; c.L.reviewed.push(a); }
+    if (a.drf !== 'none' && inR(a.drfSubmittedOn, f, t)) { c.drf++; c.L.drf.push(a); }
+    const dd = decidedOn(a);
+    if (inR(dd, f, t)) { if (a.drf === 'approved') { c.approved++; c.L.approved.push(a); } else if (a.drf === 'rejected') c.rejected++; }
+  }
+  return c;
+}
+// target for a date range: a full week gets the weekly target, a short week (the bit of a month on either end) gets a share of it
+function procTarget(step, per, f, t) {
+  const p = PT()[step];
+  if (per === 'week') { const d = daysIn(f, t) + 1, k = d >= 5 ? 1 : d / 7; return { lo: Math.ceil(p.w * k), hi: p.w2 ? Math.ceil(p.w2 * k) : 0 }; }
+  if (per === 'year') return { lo: p.m * 12, hi: p.m2 ? p.m2 * 12 : 0 };
+  if (per === 'quarter') return { lo: p.m * 3, hi: p.m2 ? p.m2 * 3 : 0 };
+  return { lo: p.m, hi: p.m2 || 0 };
+}
+const tgtTxt = tg => tg.hi && tg.hi > tg.lo ? `${tg.lo}–${tg.hi}` : String(tg.lo);
+// how a step is doing: hit / on pace / behind, with how many more are needed
+function procStatus(n, tg, f, t) {
+  const now = today();
+  if (!tg.lo) return { cls: '', txt: '', pct: 0, exp: null };
+  const pct = Math.min(100, n / tg.lo * 100);
+  if (n >= tg.lo) return { cls: 'ok', txt: tg.hi && n < tg.hi ? `Target met · stretch ${tg.hi}` : 'Target met', pct, exp: null };
+  if (now > t) return { cls: 'bad', txt: `Missed by ${tg.lo - n}`, pct, exp: null };
+  if (now < f) return { cls: '', txt: 'Not started', pct, exp: 0 };
+  const frac = (daysIn(f, now) + 1) / (daysIn(f, t) + 1), exp = tg.lo * frac, left = tg.lo - n, daysLeft = daysIn(now, t) + 1;
+  const per = daysLeft > 7 ? ` · about ${Math.ceil(left / (daysLeft / 7))} a week` : '';
+  return n >= Math.floor(exp) ? { cls: 'acc', txt: `On pace · ${left} more to go${per}`, pct, exp: exp / tg.lo * 100 } : { cls: 'warn', txt: `Behind · need ${left} more in ${plural(daysLeft, 'day')}${per}`, pct, exp: exp / tg.lo * 100 };
+}
+function procTiles(c, per, f, t, hl) {
+  return `<div class="proc">${PSTEPS.map(([k, l, d], i) => {
+    const tg = procTarget(k, per, f, t), st = procStatus(c[k], tg, f, t);
+    const extra = k === 'reviewed' ? `${c.pos} positive${c.reviewed ? ` (${pctTxt(c.pos, c.reviewed)})` : ''}` : k === 'approved' ? `${c.rejected} rejected${c.approved + c.rejected ? ` · ${pctTxt(c.approved, c.approved + c.rejected)} approval rate` : ''}` : k === 'drf' ? `${S.accounts.filter(a => a.drf === 'pending').length} pending overall` : '';
+    return `${i ? '<span class="parr" aria-hidden="true">›</span>' : ''}<div class="pt ${hl && !hl.includes(k) ? 'dim' : ''} ${k === 'approved' ? 'goal' : ''}" title="${esc(d)}">
+      <div class="k"><span class="n">${i + 1}</span>${l}</div>
+      <div class="v">${c[k]}<small> / ${tgtTxt(tg)}</small></div>
+      <div class="meter" role="img" aria-label="${c[k]} of ${tgtTxt(tg)}"><i class="${st.cls}" style="width:${st.pct}%"></i>${st.exp ? `<b style="left:${Math.min(100, st.exp)}%" title="Where you should be by today"></b>` : ''}</div>
+      <div class="s ${st.cls}-t">${st.txt || '&nbsp;'}</div>${extra ? `<div class="pxt">${extra}</div>` : ''}</div>`;
+  }).join('')}</div>`;
+}
+// compact strip used on the sheet pages
+function procStrip(f, t, per, hl, label) {
+  if (!f || !t) return '';
+  return `<div class="pstrip">
+    <div class="ph"><b>Process · ${esc(label)}</b><span class="small muted">Each step counted by the date it happened. <a href="#dashboard">Full view</a></span></div>
+    ${procTiles(procCounts(f, t), per === 'month' || per === 'week' || per === 'year' ? per : 'month', f, t, hl)}</div>`;
+}
+const monthsBack = n => { const out = []; let k = monthStart(today()); for (let i = 0; i < n; i++) { out.push(k); k = monthStart(addDays(k, -1)); } return out; };
+const firstMonth = () => { const ds = S.accounts.flatMap(a => [a.generatedOn, a.drfSubmittedOn, ...listingsOf(a).map(l => l.on)]).filter(Boolean).sort(); return ds[0] ? monthStart(ds[0]) : monthStart(today()); };
+function processSection() {
+  const fm = firstMonth(), months = []; for (let k = monthStart(today()); k >= fm; k = monthStart(addDays(k, -1))) months.push(k);
+  const k = months.includes(ui.proc) ? ui.proc : months[0], idx = months.indexOf(k), e = monthEnd(k), c = procCounts(k, e), P0 = PT();
+  // weeks of the month, empty ones left out
+  const weeks = []; for (let w = k; w <= e; w = addDays(weekEnd(w), 1)) { const we = weekEnd(w); if (w > today()) break; const wc = procCounts(w, we); if (PSTEPS.some(([s]) => wc[s])) weeks.push([w, we, wc]); }
+  const cell = (n, tg) => `<td class="r num"><span class="pc ${tg.lo ? (n >= tg.lo ? 'ok' : '') : ''}">${n}</span><small class="muted"> / ${tgtTxt(tg)}</small></td>`;
+  // where this month's approvals came from
+  const ap = c.L.approved.slice().sort((a, b) => (a.drfSubmittedOn || '').localeCompare(b.drfSubmittedOn || ''));
+  const mix = new Map(); ap.forEach(a => { const m = a.drfSubmittedOn ? monthStart(a.drfSubmittedOn) : ''; mix.set(m, (mix.get(m) || 0) + 1); });
+  const firstReview = a => { const l = listingsOf(a).filter(x => x.review !== 'awaiting').sort((x, y) => reviewedOn(x).localeCompare(reviewedOn(y)))[0]; return l ? reviewedOn(l) : ''; };
+  const firstShare = a => { const l = listingsOf(a).map(x => x.on).sort()[0]; return l || a.sharedOn || ''; };
+  const dd = (x, y) => x && y ? Math.max(0, daysIn(x, y)) : null;
+  // pending DRs that could still land this month
+  const pend = S.accounts.filter(a => a.drf === 'pending'), recentDec = S.accounts.filter(a => inR(decidedOn(a), addDays(k, -90), e));
+  const rate = recentDec.length ? recentDec.filter(a => a.drf === 'approved').length / recentDec.length : 0;
+  const isNow = k === monthStart(today()), need = Math.max(0, P0.approved.m - c.approved);
+  return `<div class="card proc-card">
+    <div class="proc-h"><div><h2 style="margin:0">Monthly process</h2><p class="small muted" style="margin:4px 0 0">Goal: <b>${P0.approved.m} DR approved</b> a month. Plan: fetch ${P0.fetched.m}+ accounts, share ${tgtTxt({ lo: P0.drf.w, hi: P0.drf.w2 })} for DR every week. Each step counts on the date it happened, so approvals this month can come from accounts fetched earlier.</p></div>
+      <div class="mnav no-print"><button class="btn sm" type="button" data-act="pmon" data-v="${months[idx + 1] || ''}" ${months[idx + 1] ? '' : 'disabled'} aria-label="Previous month">‹</button>
+        <select data-chg="pmon" aria-label="Month">${months.map(m => `<option value="${m}"${m === k ? ' selected' : ''}>${esc(monthLabel(m))}</option>`).join('')}</select>
+        <button class="btn sm" type="button" data-act="pmon" data-v="${months[idx - 1] || ''}" ${idx > 0 ? '' : 'disabled'} aria-label="Next month">›</button></div></div>
+    ${procTiles(c, 'month', k, e)}
+    ${isNow && need ? `<p class="pfc small">To reach ${P0.approved.m}: <b>${need} more approvals</b> needed. ${pend.length} DRs are pending right now${rate ? `; at the last 3 months' approval rate (${Math.round(rate * 100)}%) about <b>${Math.round(pend.length * rate)}</b> of them may be approved` : ''}. ${Math.round(pend.length * rate) < need ? 'Sharing more accounts for DR this week will help close the gap.' : 'The pending DRs could cover it, so chase approvals with the sales team.'}</p>` : ''}
+    <div class="grid g2" style="margin-top:16px">
+      <div><h3 class="h4">Week by week</h3>${weeks.length ? `<div class="tbl-wrap"><table class="sheet ptbl"><thead><tr><th>Week</th>${['Fetched', 'To sales', 'Reviewed', 'Shared for DR', 'DR approved'].map(l => `<th class="r">${l}</th>`).join('')}</tr></thead><tbody>
+        ${weeks.map(([w, we, wc]) => `<tr><td>Week ${weekNo(w)} <span class="muted small">${weekRange(w)}</span></td>${PSTEPS.map(([s]) => cell(wc[s], procTarget(s, 'week', w, we))).join('')}</tr>`).join('')}
+        <tr class="tot"><td><b>Month</b></td>${PSTEPS.map(([s]) => cell(c[s], procTarget(s, 'month', k, e))).join('')}</tr></tbody></table></div>
+        <p class="small muted" style="margin:6px 0 0">Green = weekly target met. Weeks with no activity are left out.</p>` : '<p class="muted small">No activity yet this month.</p>'}</div>
+      <div><h3 class="h4">Where ${isNow ? "this month's" : `${MON[+k.slice(5, 7) - 1]}'s`} ${plural(c.approved, 'approval')} came from</h3>
+        ${ap.length ? `<div class="hb" style="margin-bottom:12px">${[...mix].sort((a, b) => b[0].localeCompare(a[0])).map(([m, n]) => `<div class="hb-r"><i style="width:${n / ap.length * 100}%"></i><span class="l">Shared for DR in ${m ? esc(monthLabel(m)) : 'an unknown month'}${m === k ? ' (this month)' : ''}</span><span class="c num">${n}<small> · ${Math.round(n / ap.length * 100)}%</small></span></div>`).join('')}</div>
+        <div class="tbl-wrap"><table class="sheet ptbl"><thead><tr><th>Account</th><th>Fetched</th><th>To sales</th><th>Reviewed</th><th>DR shared</th><th>Approved</th><th class="r">Days</th></tr></thead><tbody>
+        ${ap.map(a => { const g = a.generatedOn, s1 = firstShare(a), r1 = firstReview(a), d1 = a.drfSubmittedOn, d2 = decidedOn(a), tot = dd(g || s1 || d1, d2);
+          return `<tr><td class="nm"><button type="button" data-act="open" data-id="${esc(a.id)}">${esc(a.name)}</button></td><td class="num">${fmtShort(g)}</td><td class="num">${fmtShort(s1)}</td><td class="num">${fmtShort(r1)}</td><td class="num">${fmtShort(d1)}</td><td class="num">${a.drfDecidedOn ? fmtShort(d2) : '<span class="muted" title="Decision date not recorded, so the DR shared date is used">≈ ' + fmtShort(d2) + '</span>'}</td><td class="r num">${tot === null ? '—' : tot}</td></tr>`; }).join('')}
+        </tbody></table></div>` : `<p class="muted small">No DR approvals ${isNow ? 'yet this month' : 'in this month'}.</p>`}</div>
+    </div></div>`;
+}
+
+/* reports: process by month */
+function targetBars(el, bs, target) {
+  mountChart(el, (svg, W, H) => {
+    const m = { l: 30, r: target ? 64 : 8, t: 18, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+    let { top, step } = niceTicks(Math.max(target || 0, 1, ...bs.map(b => b.c))); if (step % 1) { step = Math.ceil(step); top = Math.ceil(top / step) * step; }
+    const y = v => m.t + ih - v / top * ih, n = bs.length || 1, bw = iw / n, barW = Math.max(6, Math.min(44, bw * .6));
+    let s = '';
+    for (let v = 0; v <= top + 1e-9; v += step) { const yy = y(v); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yy}" y2="${yy}" stroke="var(--line)"/><text x="${m.l - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="var(--faint)">${Math.round(v)}</text>`; }
+    bs.forEach((b, i) => {
+      const x = m.l + bw * i + (bw - barW) / 2;
+      if (b.c) s += `<path d="${topRound(x, y(b.c), barW, y(0) - y(b.c), 4)}" fill="${target && b.c >= target ? 'var(--ok)' : 'var(--accent)'}"/>`;
+      s += `<text x="${x + barW / 2}" y="${y(b.c) - 5}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)" stroke="var(--bg)" stroke-width="3" paint-order="stroke">${b.c}</text>`;
+      s += `<text x="${x + barW / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(b.label)}</text>`;
+      s += `<rect data-i="${i}" x="${m.l + bw * i}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent"/>`;
+    });
+    if (target) { const ty = y(target); s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${ty}" y2="${ty}" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="5 4"/><text x="${m.l + iw + 6}" y="${ty + 4}" font-size="11.5" fill="var(--ink)">Target ${target}</text>`; }
+    s += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--line2)"/>`;
+    svg.innerHTML = s;
+    svg.onmousemove = e => { const i = e.target.dataset?.i; if (i === undefined) return hideTip(); showTip(bs[i].tip, e.clientX, e.clientY); };
+    svg.onmouseleave = hideTip;
+  });
+}
+function renderProcessReport(v) {
+  const n = +(ui.rpt.pm || 6), fm = firstMonth(), months = monthsBack(n).filter(m => m >= fm).reverse(), P0 = PT();
+  const rows = months.map(m => [m, procCounts(m, monthEnd(m))]);
+  // approvals by how long after the DR was shared
+  const lag = months.map(m => { const L = procCounts(m, monthEnd(m)).L.approved, o = { same: 0, one: 0, two: 0, unk: 0 };
+    L.forEach(a => { if (!a.drfSubmittedOn || !a.drfDecidedOn) return o.unk++; const d = (+m.slice(0, 4) - +a.drfSubmittedOn.slice(0, 4)) * 12 + (+m.slice(5, 7) - +a.drfSubmittedOn.slice(5, 7)); d <= 0 ? o.same++ : d === 1 ? o.one++ : o.two++; }); return [m, o, L.length]; });
+  const hit = s => rows.filter(([m, c]) => c[s] >= procTarget(s, 'month', m, monthEnd(m)).lo).length;
+  v.innerHTML = `<div class="view-h"><div><h1>Reports</h1><p>The monthly process, step by step, against your targets.</p></div>
+    <div class="row no-print"><select data-chg="pm" aria-label="Range" style="width:auto">${[[3, 'Last 3 months'], [6, 'Last 6 months'], [12, 'Last 12 months']].map(([a, b]) => `<option value="${a}"${a === n ? ' selected' : ''}>${b}</option>`).join('')}</select>
+    <button class="btn" type="button" data-act="print">Print / PDF</button></div></div>
+    <div class="card"><h2>DR approved each month</h2><p class="small muted" style="margin:-6px 0 8px">Counted in the month the approval came in. Green bars met the ${P0.approved.m} target.</p><div class="fig" id="procChart" style="height:240px"><svg role="img" aria-label="DR approved per month against the target"></svg></div></div>
+    <div class="card" style="margin-top:16px;padding:0"><div class="tbl-wrap"><table class="sheet ptbl"><thead><tr><th>Month</th>${PSTEPS.map(([s, l]) => `<th class="r">${l}</th>`).join('')}<th class="r">Positive rate</th><th class="r">Approval rate</th></tr></thead><tbody>
+      ${rows.slice().reverse().map(([m, c]) => `<tr><td><b>${esc(monthLabel(m))}</b>${m === monthStart(today()) ? ' <span class="pill acc" style="font-size:11px;padding:0 7px">so far</span>' : ''}</td>${PSTEPS.map(([s]) => { const tg = procTarget(s, 'month', m, monthEnd(m)); return `<td class="r num"><span class="pc ${c[s] >= tg.lo ? 'ok' : ''}">${c[s]}</span><small class="muted"> / ${tgtTxt(tg)}</small></td>`; }).join('')}<td class="r num">${pctTxt(c.pos, c.reviewed)}</td><td class="r num">${pctTxt(c.approved, c.approved + c.rejected)}</td></tr>`).join('')}
+      <tr class="tot"><td><b>Months on target</b></td>${PSTEPS.map(([s]) => `<td class="r num">${hit(s)} of ${rows.length}</td>`).join('')}<td></td><td></td></tr></tbody></table></div></div>
+    <div class="card" style="margin-top:16px"><h2>When were this month's approvals shared for DR?</h2><p class="small muted" style="margin:-6px 0 12px">Approvals often come from DRs shared a month or two earlier. This shows how much of each month's result was earlier effort.</p>
+      <div class="tbl-wrap"><table class="sheet ptbl"><thead><tr><th>Approved in</th><th class="r">Total</th><th class="r">Shared same month</th><th class="r">1 month earlier</th><th class="r">2+ months earlier</th><th class="r">Date not recorded</th></tr></thead><tbody>
+      ${lag.slice().reverse().map(([m, o, t]) => `<tr><td><b>${esc(monthLabel(m))}</b></td><td class="r num"><b>${t}</b></td>${['same', 'one', 'two', 'unk'].map(x => `<td class="r num">${o[x] ? `${o[x]} <small class="muted">${Math.round(o[x] / t * 100)}%</small>` : '—'}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`;
+  targetBars($('#procChart'), rows.map(([m, c]) => ({ label: MON[+m.slice(5, 7) - 1], c: c.approved, tip: `<b>${esc(monthLabel(m))}</b><div class="tr"><span>DR approved</span><b>${c.approved}</b></div><div class="tr"><span>Shared for DR</span><span>${c.drf}</span></div><div class="tr"><span>Rejected</span><span>${c.rejected}</span></div><div class="tr"><span>Target</span><span>${P0.approved.m}</span></div>` })), P0.approved.m);
 }
 
 /* ---------- the two sheets: Accounts (sales review) and DRF ---------- */
@@ -1040,6 +1186,8 @@ function updateSheet(v, kind) {
       <select data-chg="fown" data-k="${kind}" aria-label="Account manager"${ui.fown[kind] ? ' class="on"' : ''}><option value="">All account managers</option>${filterVals(kind, rowOwner).map(x => `<option${x === ui.fown[kind] ? ' selected' : ''}>${esc(x)}</option>`).join('')}<option value="__none"${ui.fown[kind] === '__none' ? ' selected' : ''}>Not assigned</option></select>
       ${ui.fsrc[kind] || ui.fown[kind] ? `<button class="btn sm" type="button" data-act="fclr" data-k="${kind}">Clear filters</button>` : ''}
     </div>
+    ${(() => { let f0 = k, t0 = vEnd(k, per); if (kind === 'accounts' && per === 'week') { const ds = rows.map(r => r.l.on).sort(); f0 = ds[0]; t0 = ds[ds.length - 1]; }
+      return procStrip(f0, t0, per, kind === 'accounts' ? ['fetched', 'shared', 'reviewed'] : ['drf', 'approved'], periodName(k, per)); })()}
     <div class="msum">${sheetSummary(kind, rows).map(([l, val, c]) => `<div><div class="k">${c ? `<i class="dot" style="background:${c}"></i>` : ''}${l}</div><div class="v">${val}</div></div>`).join('')}</div>
     ${html.join('') || `<div class="card empty">${ui.fsrc[kind] || ui.fown[kind] ? 'No accounts match these filters in this ' + per + '.' : 'Nothing in this ' + per + ' yet.'}</div>`}`;
 }
@@ -1277,9 +1425,9 @@ function weekStats(f, t) {
   }
   return r;
 }
-const tabsHtml = () => `<div class="seg tabs no-print" role="tablist" aria-label="Report type">${[['weekly', 'Weekly review'], ['trends', 'Trends']].map(([k, l]) => `<button type="button" role="tab" class="acc" data-act="rtab" data-v="${k}" aria-pressed="${(ui.rpt.tab || 'weekly') === k}">${l}</button>`).join('')}</div>`;
+const tabsHtml = () => `<div class="seg tabs no-print" role="tablist" aria-label="Report type">${[['process', 'Monthly process'], ['weekly', 'Weekly review'], ['trends', 'Trends']].map(([k, l]) => `<button type="button" role="tab" class="acc" data-act="rtab" data-v="${k}" aria-pressed="${(ui.rpt.tab || 'process') === k}">${l}</button>`).join('')}</div>`;
 function renderReports(v) {
-  if ((ui.rpt.tab || 'weekly') === 'trends') renderTrends(v); else renderWeekly(v);
+  const tb = ui.rpt.tab || 'process'; if (tb === 'trends') renderTrends(v); else if (tb === 'weekly') renderWeekly(v); else renderProcessReport(v);
   $('.view-h', v).insertAdjacentHTML('afterend', tabsHtml());
 }
 let lastSummary = '';
@@ -1381,11 +1529,10 @@ function renderSettings(v) {
       <div class="set-list"><span class="pill">${esc(OWNER())} · owner</span>${(S.team || []).map(e => `<span class="pill">${esc(e)}${isOwner() ? `<button type="button" data-act="team-del" data-e="${esc(e)}" aria-label="Remove ${esc(e)}">×</button>` : ''}</span>`).join('')}</div>
       ${isOwner() ? `<form class="row" id="teamF" style="margin-top:12px"><input type="email" placeholder="teammate@kaizenat.com" aria-label="Teammate email" required><button class="btn" type="submit" style="flex:0 0 auto">Add to team</button></form>
       <p class="small muted" style="margin:8px 0 0">Then send them the tracker link: <code>${esc(location.origin)}</code></p>` : '<p class="small muted">Only the owner can add or remove people.</p>'}</div>` : ''}
-    <div class="card"><h2>Targets</h2><form id="tgtF" class="row">
-      <label class="f"><span>DRF per week</span><input type="number" min="0" name="week" value="${st.targets.week}"></label>
-      <label class="f"><span>DRF per month</span><input type="number" min="0" name="month" value="${st.targets.month}"></label>
-      <label class="f"><span>DRF per quarter</span><input type="number" min="0" name="quarter" value="${st.targets.quarter}"></label>
-      <button class="btn" type="submit" style="flex:0 0 auto">Save targets</button></form></div>
+    <div class="card"><h2>Process targets</h2><p class="small muted" style="margin:-6px 0 12px">Used on the Dashboard, the sheet pages and Reports. Leave "up to" empty if there's no range.</p>
+      <form id="tgtF"><div class="tbl-wrap"><table class="sheet tgt-t"><thead><tr><th>Step</th><th>Per week</th><th>Up to</th><th>Per month</th><th>Up to</th></tr></thead><tbody>
+      ${PSTEPS.map(([k, l]) => { const p = PT()[k]; return `<tr><td><b>${l}</b></td><td><input type="number" min="0" name="${k}.w" value="${p.w || 0}"></td><td><input type="number" min="0" name="${k}.w2" value="${p.w2 || ''}" placeholder="—"></td><td><input type="number" min="0" name="${k}.m" value="${p.m || 0}"></td><td><input type="number" min="0" name="${k}.m2" value="${p.m2 || ''}" placeholder="—"></td></tr>`; }).join('')}
+      </tbody></table></div><button class="btn" type="submit" style="margin-top:12px">Save targets</button></form></div>
     ${listEd('owners', 'Account owners')}
     ${listEd('sources', 'Sources')}
     <div class="card"><h2>Backup &amp; data</h2><p class="small muted">${S.accounts.length} accounts. Keep a backup before big changes.</p>
@@ -1404,7 +1551,11 @@ function renderSettings(v) {
     e.preventDefault(); const em = tf.querySelector('input').value.trim().toLowerCase(); if (!em) return;
     try { await FirebaseStore.addTeam(em); tf.reset(); toast(`Added ${em}`); } catch (x) { toast('Could not add: ' + x.message); }
   };
-  $('#tgtF').onsubmit = async e => { e.preventDefault(); const fd = new FormData(e.target); await saveSettings({ ...st, targets: { week: +fd.get('week') || 0, month: +fd.get('month') || 0, quarter: +fd.get('quarter') || 0 } }); toast('Targets saved'); };
+  $('#tgtF').onsubmit = async e => {
+    e.preventDefault(); const fd = new FormData(e.target), process = {};
+    for (const [k] of PSTEPS) { process[k] = { w: +fd.get(k + '.w') || 0, m: +fd.get(k + '.m') || 0 }; const w2 = +fd.get(k + '.w2') || 0, m2 = +fd.get(k + '.m2') || 0; if (w2 > process[k].w) process[k].w2 = w2; if (m2 > process[k].m) process[k].m2 = m2; }
+    await saveSettings({ ...st, process, targets: { week: process.drf.w, month: process.drf.m, quarter: process.drf.m * 3 } }); toast('Targets saved');
+  };
   $$('form[data-add]', v).forEach(fm => fm.onsubmit = async e => {
     e.preventDefault(); const k = fm.dataset.add, val = fm.querySelector('input').value.trim(); if (!val || st[k].includes(val)) return;
     await saveSettings({ ...st, [k]: [...st[k], val] });
@@ -1449,6 +1600,7 @@ document.addEventListener('click', async e => {
     case 'rgrain': ui.rpt.grain = el.dataset.v; saveUi(); render(); break;
     case 'csv-copy': copyText(lastCsv, 'Report'); break;
     case 'csv-dl': download(`drf-report-${today()}.csv`, lastCsv); break;
+    case 'pmon': ui.proc = el.dataset.v; render(); break;
     case 'print': try { window.print(); } catch { toast('Printing is blocked here. Open the tracker in its own tab to print.'); } break;
     case 'set-del': { const k = el.dataset.k, i = +el.dataset.i; await saveSettings({ ...S.settings, [k]: S.settings[k].filter((_, j) => j !== i) }); break; }
     case 'bk-dl': download(`drf-backup-${today()}.json`, JSON.stringify({ exportedAt: nowISO(), settings: S.settings, accounts: S.accounts }, null, 1), 'application/json'); break;
@@ -1477,6 +1629,8 @@ document.addEventListener('change', e => {
   else if (C === 'desc') { const a = S.accounts.find(x => x.id === id), t = el.value.trim(); if (a && (a.description || '') !== t) act.desc(id, t); }
   else if (C === 'wk') { ui.wk = el.value; render(); }
   else if (C === 'mon') { ui.anchor[el.dataset.k] = el.value; render(); }
+  else if (C === 'pmon') { ui.proc = el.value; render(); }
+  else if (C === 'pm') { ui.rpt.pm = +el.value; saveUi(); render(); }
   else if (C === 'fsrc' || C === 'fown') { ui[C][el.dataset.k] = el.value; render(); }
 });
 $('#addBtn').onclick = () => openAdd(ui.view === 'drf');
